@@ -29,6 +29,9 @@ const DEFAULT_SETTINGS = {
     ffmpegDir: '',
     outputDir: '',
     autoCheckOnAdd: true,
+    autoAll: false,
+    autoFixOnAdd: false,
+    autoUploadOnDone: false,
     proxy: '',
 };
 
@@ -441,9 +444,97 @@ class Core extends EventEmitter {
         const found = this.collectFiles(paths);
         const r = this.addFiles(found, { hint });
         this.emitState();
-        if (this.state.settings.autoCheckOnAdd && r.added.length) this.enqueueCheck({ ids: r.added });
+        if (this.autoEnabled('autoCheckOnAdd') && r.added.length) this.enqueueCheck({ ids: r.added });
         this.log('info', '导入了 ' + r.added.length + ' 个视频，分成 ' + r.dates.length + ' 个日期' + (r.skipped ? '，' + r.skipped + ' 个已存在' : ''));
+        for (const d of r.dates) this.maybeAutoFlow(d);
         return { added: r.added.length, dates: r.dates, skipped: r.skipped };
+    }
+
+    // ------------------------------------------------------------ 全自动流程 ------------------------------------------------------------
+    /** 总开关打开时，下面这些单项都视为开启；单项开关用于自定义组合。 */
+    autoEnabled(key) {
+        const s = this.state.settings || {};
+        return !!(s.autoAll || s[key]);
+    }
+
+    isAutoFixable(v) {
+        if (!v || !v.check || v.check.ok || v.fixing || v.autoFixTried) return false;
+        return !(v.check.issues || []).some((i) => i.severity === 'error' && i.fixable === false);
+    }
+
+    /** 这一天还有视频在检测/修复队列里时，不能提前上传。 */
+    dateAutomationBusy(date) {
+        const t = this.state.templates[date];
+        if (!t) return true;
+        const ids = new Set(t.videos);
+        if (this.checkActive && ids.has(this.checkActive.id)) return true;
+        if (this.checkQueue.some((id) => ids.has(id))) return true;
+        for (const id of t.videos) {
+            const v = this.state.videos[id];
+            if (!v || v.fixing || this.fixJobs.has(id) || v.checkState !== 'done' || !v.check) return true;
+        }
+        return false;
+    }
+
+    /** 检测/修复完成后调用：该修的自动修，修好且整日就绪的自动上传。 */
+    maybeAutoFlow(date) {
+        const s = this.state.settings || {};
+        if (!s.autoAll && !s.autoFixOnAdd && !s.autoUploadOnDone) return;
+        const dates = date ? [date] : this.viewDates();
+        for (const d of dates) {
+            const t = this.state.templates[d];
+            if (!t || !t.videos.length) continue;
+
+            if (this.autoEnabled('autoFixOnAdd')) {
+                let started = false;
+                for (const id of t.videos) {
+                    const v = this.state.videos[id];
+                    if (!this.isAutoFixable(v)) continue;
+                    if (this.checkActive && this.checkActive.id === id) continue;
+                    if (this.checkQueue.includes(id)) continue;
+                    v.autoFixTried = true;
+                    this.log('info', `全自动：${v.name} 检测不通过，正在自动修复`);
+                    Promise.resolve(this.startFix({ id, method: 'auto' }))
+                        .then((r) => {
+                            if (r && r.started === false) {
+                                v.autoFixTried = false;
+                                this.log('warn', `全自动：${v.name} 暂不能自动修复（${r.reason}）`);
+                            }
+                        })
+                        .catch((e) => {
+                            v.autoFixTried = false;
+                            this.log('error', `全自动：${v.name} 自动修复启动失败：${e.message}`);
+                        });
+                    started = true;
+                    break;
+                }
+                if (started) continue;
+            }
+
+            if (!this.autoEnabled('autoUploadOnDone')) continue;
+            if (this.dateAutomationBusy(d)) continue;
+            if (t.upload && ['running', 'queued', 'done'].includes(t.upload.state)) continue;
+            // 文件夹监控会按自己的批次投稿，避免两边重复提交同一天
+            const mt = this.monitor && this.monitor.status ? this.monitor.status() : null;
+            if (mt && (mt.running || mt.waiting) && t.videos.some((id) => this.state.videos[id] && this.state.videos[id].watched)) continue;
+            const problem = this.validateForUpload(d, null);
+            if (problem) continue;
+            if (!this.login) {
+                this._autoNoLoginNoticed = this._autoNoLoginNoticed || new Set();
+                if (!this._autoNoLoginNoticed.has(d)) {
+                    this._autoNoLoginNoticed.add(d);
+                    this.log('warn', `${d}：已自动检测到可投稿，但还没有登录 B 站，暂不自动上传`);
+                }
+                continue;
+            }
+            if (this._autoNoLoginNoticed) this._autoNoLoginNoticed.delete(d);
+            this.log('info', `全自动：${d} 检测/修复通过，正在自动上传`);
+            try {
+                this.startUpload({ dates: [d] });
+            } catch (e) {
+                this.log('error', `全自动：${d} 自动上传失败：${e.message}`);
+            }
+        }
     }
 
     // ------------------------------------------------------------ 渲染 ------------------------------------------------------------
@@ -547,6 +638,8 @@ class Core extends EventEmitter {
             }
             this.checkActive = { id, abort: new AbortController() };
             video.checkState = 'checking';
+            video.autoFixTried = false; // 重新检测后，允许再试一次自动修复
+            video.fixError = null;
             this.emitState();
             try {
                 const target = video.fixedPath || video.path;
@@ -573,6 +666,7 @@ class Core extends EventEmitter {
             }
             this.checkActive = null;
             this.emitState();
+            this.maybeAutoFlow(video.date);
         }
     }
 
@@ -596,6 +690,7 @@ class Core extends EventEmitter {
         const tools = this.tools();
         if (!tools.ffmpeg || !tools.ffprobe) throw new Error('找不到 ffmpeg / ffprobe，请在设置里指定目录。');
         const job = { abort: new AbortController(), startedAt: Date.now() };
+        video.autoFixTried = true; // 这次检测结果已经试过修复，修不好就不再反复自动修
         this.fixJobs.set(id, job);
         video.fixing = { method, stage: 'prepare', ratio: 0, startedAt: Date.now() };
         this.emitState();
@@ -630,6 +725,7 @@ class Core extends EventEmitter {
             }
             this.fixJobs.delete(id);
             this.emitState();
+            this.maybeAutoFlow(video.date);
         })();
         return { started: true };
     }
@@ -1209,6 +1305,7 @@ Core.prototype.methods = {
         Object.assign(this.state.settings, p.patch || {});
         this._zones = null;
         this.emitState();
+        this.maybeAutoFlow();
         return this.state.settings;
     },
     'profiles:save': function (p) {

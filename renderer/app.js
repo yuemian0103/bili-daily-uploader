@@ -146,6 +146,9 @@
             ffmpegDir: '',
             outputDir: '',
             autoCheckOnAdd: true,
+            autoAll: false,
+            autoFixOnAdd: false,
+            autoUploadOnDone: false,
             proxy: '',
         };
     }
