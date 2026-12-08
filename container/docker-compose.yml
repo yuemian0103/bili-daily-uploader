@@ -1,0 +1,32 @@
+# 分日投稿助手 · 容器版（NAS / Docker）
+#
+# 用法：
+#   1. 把下面 volumes 里 “/volume1/录播” 改成 NAS 上录像所在的真实路径
+#   2. （可选）取消注释 BILI_DAILY_PASSWORD 并改成你自己的访问密码
+#   3. 在这个目录执行：docker compose up -d --build
+#   4. 浏览器打开 http://NAS的IP:17821
+#
+# 详细说明见同目录的《容器版使用说明.txt》。
+
+services:
+  bili-daily:
+    build: .
+    image: bili-daily:1.0.0
+    container_name: bili-daily
+    restart: unless-stopped
+    init: true                   # 由 Docker 负责回收子进程、转发停止信号
+    ports:
+      - "17821:17821"            # 左边是 NAS 对外提供的端口，按需修改
+    environment:
+      TZ: Asia/Shanghai
+      # 访问密码（建议设置）。不设置时第一次启动会自动生成一个，用 docker logs bili-daily 查看
+      # BILI_DAILY_PASSWORD: "改成你自己的密码"
+      # 以哪个用户运行，对齐 NAS 上的文件权限（不写则以 root 运行）。
+      # 启动时会自动把下面挂载的 ./data 改成属于这个用户；录像目录不会被改动
+      # PUID: "1000"
+      # PGID: "1000"
+    volumes:
+      - ./data:/data                       # 登录信息、设置、日志（会自动生成这个文件夹）
+      - /volume1/录播:/recordings          # ← 改成 NAS 上录像所在的真实路径
+      # 如果不想让容器改动原始录像，可以改成只读挂载，并在软件设置里把“修复后的文件保存到”指向一个可写的目录：
+      # - /volume1/录播:/recordings:ro

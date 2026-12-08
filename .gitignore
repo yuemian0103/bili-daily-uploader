@@ -1,0 +1,26 @@
+# 依赖（npm install 可恢复）
+node_modules/
+
+# 打包产物（成品通过 GitHub Release 发布，不进仓库）
+dist/
+_build/
+*.zip
+
+# 大体积第三方二进制（打包脚本会从缓存/网络获取，成品包里已含）
+bin/ffmpeg.exe
+bin/ffprobe.exe
+
+# 运行时数据 / 凭证 / 日志（禁止入库）
+data/
+credentials.json
+state.json
+*.log
+访问密码.json
+便携模式.txt
+
+# 系统/编辑器杂项
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

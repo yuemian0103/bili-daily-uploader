@@ -1,0 +1,28 @@
+{
+  "name": "bili-daily-uploader",
+  "productName": "分日投稿助手",
+  "version": "1.0.0",
+  "description": "按日期自动分组的 B 站直播录像投稿工具，上传前本地检测时间戳跳变并一键修复",
+  "main": "main/main.js",
+  "private": true,
+  "license": "MIT",
+  "author": "",
+  "type": "commonjs",
+  "scripts": {
+    "start": "electron .",
+    "web": "node main/web.js",
+    "test": "node --test \"tests/*.test.js\"",
+    "smoke": "electron . --smoke-test",
+    "icon": "node tools/make-icon.js",
+    "package": "node tools/package.js",
+    "package:container": "node tools/container-build.js"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "rcedit": "^5.0.1",
+    "vue": "^3.5.47"
+  }
+}

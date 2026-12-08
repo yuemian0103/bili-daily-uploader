@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' http://127.0.0.1:*;">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>分日投稿助手</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app" v-cloak>
+  <div v-if="needAccess" class="access-gate">
+    <form class="access-card" @submit.prevent="accessLogin">
+      <div class="access-brand"><span class="brand-mark"><i-icon name="calendar" :size="22"></i-icon></span><b>分日投稿助手</b></div>
+      <h2>请输入访问密码</h2>
+      <p class="muted">网页版由访问密码保护。第一次启动时密码是自动生成的，请查看容器的启动日志（<code>docker logs 分日投稿助手</code>）；也可以用环境变量 <code>BILI_DAILY_PASSWORD</code> 指定。</p>
+      <div class="access-row">
+        <input class="input" type="password" v-model.trim="accessPassword" placeholder="访问密码" autocomplete="current-password" v-focus>
+        <button class="btn btn-primary" type="submit" :disabled="accessBusy || !accessPassword">{{ accessBusy ? '登录中…' : '登录' }}</button>
+      </div>
+      <div v-if="accessError" class="danger mt8">{{ accessError }}</div>
+      <p class="muted small mt12">这里只是打开这个网页；B 站账号是进入之后再扫码登录的。</p>
+    </form>
+  </div>
+
+  <div class="app" v-show="!needAccess">
+
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark"><i-icon name="calendar" :size="18"></i-icon></span>
+        <span class="brand-name">分日投稿助手</span>
+        <span v-if="!isElectron" class="badge badge-muted brand-badge" title="通过浏览器使用：这里显示的是服务器（NAS）上的录像">网页版</span>
+      </div>
+      <div class="topbar-center" v-if="view && dates.length">
+        <span class="topbar-label">主播档案</span>
+        <div class="select-wrap">
+          <select class="select" :value="currentProfile ? currentProfile.id : ''" @change="setDateProfile($event.target.value)">
+            <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
+          </select>
+        </div>
+        <button v-if="currentProfile" class="btn btn-ghost btn-sm" @click="openProfile(currentProfile.id)" title="编辑主播档案的标题/简介/标签模板"><i-icon name="edit" :size="14"></i-icon>编辑档案</button>
+        <button class="btn btn-ghost btn-sm" @click="reidentifyProfiles" title="从视频文件名里的主播名重新识别各日期的档案（修复档案名是文件夹名的情况）"><i-icon name="scan" :size="14"></i-icon>按文件名识别主播</button>
+        <button class="btn btn-ghost btn-sm" @click="newProfile" title="新建主播档案"><i-icon name="plus" :size="14"></i-icon>新建</button>
+        <button class="btn btn-ghost btn-sm" @click="openRename" title="给全部日期的视频文件名批量加主播名等前缀（在硬盘上重命名）"><i-icon name="edit" :size="14"></i-icon>批量重命名</button>
+      </div>
+      <div class="topbar-right">
+        <div v-if="account" class="account" :title="account.uname + '（点击管理账号）'" @click="openAccounts">
+          <img class="avatar" :src="account.face" referrerpolicy="no-referrer" alt="">
+          <span class="account-name">{{ account.uname }}</span>
+        </div>
+        <button v-else class="btn btn-primary btn-sm" @click="openLogin"><i-icon name="user" :size="14"></i-icon>登录 B 站</button>
+        <button class="icon-btn" @click="openHelp" title="使用说明"><i-icon name="help"></i-icon></button>
+        <button class="icon-btn" @click="openSettings" title="设置"><i-icon name="settings"></i-icon></button>
+      </div>
+    </header>
+
+    <div class="main" :class="{ 'no-panel': !current }">
+      <aside class="sidebar">
+        <div class="sidebar-actions">
+          <button class="btn btn-primary btn-block" :disabled="busy" @click="pickFiles"><i-icon name="import" :size="16"></i-icon>{{ isElectron ? '导入视频' : '从服务器导入' }}</button>
+          <div class="sidebar-sub">
+            <button class="btn btn-ghost btn-sm" @click="pickFolder">选择文件夹</button>
+            <button class="btn btn-ghost btn-sm" @click="openImportText">粘贴路径</button>
+          </div>
+          <button class="btn btn-block mt8" :class="monitor && (monitor.running || monitor.waiting) ? 'btn-secondary' : ''" @click="openMonitor"><i-icon name="folder" :size="15"></i-icon>文件夹监控<template v-if="monitor && (monitor.running || monitor.waiting)">（进行中）</template></button>
+        </div>
+        <div class="sidebar-stats" v-if="dates.length">
+          <span><b>{{ totalStats.days }}</b> 天</span>
+          <span><b>{{ totalStats.videos }}</b> 个视频</span>
+          <span :class="{ danger: totalStats.problems }"><b>{{ totalStats.problems }}</b> 个不能上传</span>
+          <button class="stats-clear" title="从列表删除全部日期（不删硬盘文件；正在上传的会保留）" @click="removeAllDates"><i-icon name="trash" :size="13"></i-icon></button>
+        </div>
+        <div class="sidebar-list">
+          <div v-for="t in dates" :key="t.date" class="date-card" :class="{ active: t.date === selectedDate }" @click="selectDate(t.date)">
+            <div class="date-card-main">
+              <div class="date-num">{{ t.date.slice(5) }}</div>
+              <div class="date-year">{{ t.date.slice(0, 4) }} · {{ weekday(t.date) }}</div>
+            </div>
+            <div class="date-card-info">
+              <div class="date-card-count">{{ t.summary.total }} 个视频<template v-if="t.summary.size"> · {{ fmtSize(t.summary.size) }}</template></div>
+              <div class="date-dots">
+                <span v-for="v in t.videos" :key="v" class="dot" :class="dotClass(view.videos[v])" :title="view.videos[v].name"></span>
+              </div>
+            </div>
+            <div class="date-card-badge">
+              <span v-if="t.upload" class="badge" :class="'badge-' + uploadBadge(t).type">{{ uploadBadge(t).text }}</span>
+              <span v-else-if="t.summary.fail" class="badge badge-danger">{{ t.summary.fail }} 个不能上传</span>
+              <span v-else-if="t.summary.fixing" class="badge badge-info">修复中</span>
+              <span v-else-if="t.summary.unchecked" class="badge badge-muted">待检测 {{ t.summary.unchecked }}</span>
+              <span v-else class="badge badge-ok">可上传</span>
+            </div>
+            <button class="date-card-remove" title="从列表移除这一天（不删硬盘文件）" @click.stop="removeDateCard(t.date)"><i-icon name="trash" :size="13"></i-icon></button>
+          </div>
+        </div>
+        <div class="sidebar-footer">
+          <button class="btn btn-block btn-secondary" :disabled="!readyDates.length" @click="uploadAll"><i-icon name="upload" :size="16"></i-icon>上传全部可上传的日期（{{ readyDates.length }}）</button>
+        </div>
+      </aside>
+
+      <main class="center">
+        <div v-if="!dates.length" class="empty">
+          <div class="empty-icon"><i-icon name="film" :size="38"></i-icon></div>
+          <h1>{{ isElectron ? '把主播的录像拖到这里' : '从服务器（NAS）上导入录像' }}</h1>
+          <p>支持 FLV、MP4、MKV、MOV、TS 等格式。导入后会按文件名里的日期自动分组，<b>一个日期一个模板</b>，并在上传前检测会不会被 B 站报“时间戳跳变”。</p>
+          <p class="empty-hint">能识别的文件名例如：<code>2025-11-30 19-30-00.flv</code>、<code>20251130_193000.mp4</code>、<code>2025年11月30日.mkv</code></p>
+          <p v-if="!isElectron" class="empty-hint">网页版处理的是<b>服务器（NAS）上的录像</b>：点“选择文件夹”在服务器上挑选，或把录像所在的路径粘贴进来。</p>
+          <div class="empty-actions">
+            <button v-if="isElectron" class="btn btn-primary" @click="pickFiles">选择视频文件</button>
+            <button :class="isElectron ? 'btn' : 'btn btn-primary'" @click="pickFolder">{{ isElectron ? '选择文件夹' : '选择文件夹（服务器上的）' }}</button>
+            <button class="btn btn-ghost" @click="openImportText">粘贴路径</button>
+          </div>
+        </div>
+
+        <template v-else-if="current">
+          <div class="center-head">
+            <div class="center-head-text">
+              <div class="center-date"><span class="center-date-num">{{ current.date }}</span><span class="center-weekday">{{ weekday(current.date) }}</span></div>
+              <div class="center-sub">{{ current.summary.total }} 个视频<template v-if="current.summary.size"> · {{ fmtSize(current.summary.size) }}</template><template v-if="currentProfile"> · 主播档案「{{ currentProfile.name }}」</template></div>
+            </div>
+            <div class="center-actions">
+              <button class="btn" @click="checkDate"><i-icon name="scan" :size="15"></i-icon>检测这一天</button>
+              <button class="btn btn-warning" :disabled="!currentProblems.length" @click="fixAll"><i-icon name="zap" :size="15"></i-icon>一键修复（{{ currentProblems.length }}）</button>
+              <button class="btn btn-primary" @click="uploadDate(current.date)" :disabled="current.upload && ['running', 'queued'].includes(current.upload.state)"><i-icon name="upload" :size="15"></i-icon>上传这一天</button>
+            </div>
+          </div>
+
+          <div v-if="current.upload" class="upload-banner" :class="'upload-' + current.upload.state">
+            <template v-if="current.upload.state === 'queued'"><span class="spinner"></span><span>排队中，等前面的日期传完就会开始</span><a class="link" @click="cancelUpload(current.date)">取消</a></template>
+            <template v-else-if="current.upload.state === 'running'">
+              <span class="spinner"></span><span>上传中 {{ uploadPct(current) }}%</span>
+              <div class="progress"><div class="progress-bar bar-upload" :style="{ width: uploadPct(current) + '%' }"></div></div>
+              <a class="link" @click="cancelUpload(current.date)">取消</a>
+            </template>
+            <template v-else-if="current.upload.state === 'done'">
+              <i-icon name="check" :size="16"></i-icon>
+              <span v-if="current.upload.results && current.upload.results.length === 1">投稿成功：<a class="link" @click="openBv(current.upload.results[0].bvid)">{{ current.upload.results[0].bvid }}</a></span>
+              <span v-else>投稿成功，共 {{ current.upload.results.length }} 个稿件：<a v-for="r in current.upload.results" :key="r.bvid" class="link" @click="openBv(r.bvid)">{{ r.bvid }}</a></span>
+              <a class="link" @click="clearUpload(current.date)">知道了</a>
+            </template>
+            <template v-else>
+              <i-icon name="alert" :size="16"></i-icon><span class="upload-error">{{ uploadErrorText(current) }}</span>
+              <a class="link" @click="clearUpload(current.date)">关闭</a>
+            </template>
+          </div>
+
+          <div class="video-list">
+            <div v-for="(v, i) in currentVideos" :key="v.id" class="video" :class="['video-' + statusOf(v).type, { 'video-fixed': v.fixedPath }]">
+              <div class="video-index">{{ current.rendered && current.rendered.mode === 'separate' ? i + 1 : 'P' + (i + 1) }}</div>
+              <div class="video-body">
+                <div class="video-row">
+                  <div class="video-name" :title="v.path">{{ v.name }}<span v-if="v.fixedPath" class="tag-fixed">已修复</span></div>
+                  <div class="video-meta">
+                    <span>{{ fmtSize(v.size) }}</span>
+                    <span v-if="durationOf(v) !== null">{{ fmtDuration(durationOf(v)) }}</span>
+                    <span v-if="v.check && v.check.stats && v.check.stats.video">{{ v.check.stats.video.width }}×{{ v.check.stats.video.height }}</span>
+                  </div>
+                  <span class="badge" :class="'badge-' + badgeType(statusOf(v).type)">{{ statusOf(v).label }}</span>
+                </div>
+
+                <div v-if="statusOf(v).type === 'checking'" class="video-progress">
+                  <div class="progress"><div class="progress-bar" :class="{ indeterminate: checkPct(v) === null }" :style="{ width: (checkPct(v) || 30) + '%' }"></div></div>
+                  <div class="video-progress-line"><span>正在逐帧扫描时间戳<template v-if="checkPct(v)"> · {{ checkPct(v) }}%</template></span></div>
+                </div>
+
+                <div v-if="statusOf(v).type === 'fixing'" class="video-progress">
+                  <div class="progress"><div class="progress-bar bar-fix" :style="{ width: ((fixProgress(v) && fixProgress(v).ratio != null ? fixProgress(v).ratio * 100 : 30) || 30) + '%' }"></div></div>
+                  <div class="video-progress-line"><span>{{ fixLabel(v) }}</span><a class="link" @click="cancelFix(v)">取消</a></div>
+                </div>
+
+                <div v-if="isUploading(current, v)" class="video-progress">
+                  <div class="progress"><div class="progress-bar bar-upload" :style="{ width: ((uploadProgress(v) && uploadProgress(v).ratio * 100) || 2) + '%' }"></div></div>
+                  <div class="video-progress-line"><span>上传中 {{ uploadProgress(v) ? Math.round(uploadProgress(v).ratio * 100) : 0 }}%<template v-if="uploadProgress(v) && uploadProgress(v).speed"> · {{ fmtSpeed(uploadProgress(v).speed) }}</template></span></div>
+                </div>
+
+                <div v-if="v.bvcIssue" class="notice notice-danger">
+                  <i-icon name="alert" :size="14"></i-icon>
+                  <div><b>B 站反馈这个视频有问题：</b>{{ v.bvcIssue.reason }}。请修复后重新上传。</div>
+                </div>
+
+                <div v-if="v.history && v.history.bvid && !v.bvcIssue" class="notice notice-info">
+                  <i-icon name="check" :size="14"></i-icon>
+                  <div>以前投稿过 <a class="link" @click="openBv(v.history.bvid)">{{ v.history.bvid }}</a>，上传时会自动跳过。<a class="link" @click="forgetHistory(v)">重新投稿</a></div>
+                </div>
+
+                <div v-if="v.fix && !v.fixing" class="notice notice-ok">
+                  <i-icon name="check" :size="14"></i-icon>
+                  <div>{{ v.fix.method === 'lossless' ? '无损修复' : '重新压制' }}后的文件：{{ v.fix.path.split(/[\\/]/).pop() }} <a class="link" @click="restoreVideo(v)">还原</a></div>
+                </div>
+
+                <div v-if="v.check && v.check.issues && v.check.issues.length && (statusOf(v).type === 'fail' || statusOf(v).type === 'warn')" class="issues">
+                  <div v-for="(iss, k) in v.check.issues" :key="k" class="issue" :class="'issue-' + iss.severity">
+                    <i-icon :name="iss.severity === 'error' ? 'alert' : 'info'" :size="14"></i-icon>
+                    <div class="issue-body">
+                      <div class="issue-msg">{{ iss.message }}</div>
+                      <div v-if="iss.detail" class="muted small">技术详情：{{ iss.detail }}</div>
+                      <div v-if="iss.samples && iss.samples.length && (expanded[v.id] || iss.severity === 'error')" class="issue-samples">
+                        <span v-for="s in iss.samples.slice(0, expanded[v.id] ? 8 : 3)" :key="s.timeMs" class="chip chip-time">{{ s.timeText }}<template v-if="s.amountMs"> · {{ iss.code === 'TS_BACKWARD' ? '回退' : '相差' }} {{ fmtAmount(s.amountMs) }}</template></span>
+                        <a v-if="iss.samples.length > 3 && !expanded[v.id]" class="link small" @click="expanded[v.id] = true">还有 {{ iss.samples.length - 3 }} 处…</a>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="video-actions">
+                  <template v-if="statusOf(v).type === 'fail' && isFixable(v)">
+                    <button v-if="canLossless(v)" class="btn btn-sm btn-warning" @click="fixVideo(v, 'auto')" title="只改时间戳，不重新编码，几秒完成"><i-icon name="zap" :size="14"></i-icon>无损快速修复</button>
+                    <button class="btn btn-sm" @click="fixVideo(v, 'reencode')" title="重新编码，最稳妥但比较慢"><i-icon name="tool" :size="14"></i-icon>重新压制</button>
+                  </template>
+                  <button v-if="statusOf(v).type === 'none'" class="btn btn-sm btn-secondary" @click="checkVideo(v)"><i-icon name="scan" :size="14"></i-icon>检测</button>
+                  <button v-if="['pass', 'warn', 'error'].includes(statusOf(v).type) || (statusOf(v).type === 'fail' && !isFixable(v))" class="btn btn-sm btn-ghost" @click="checkVideo(v)" title="等录制结束后再检测一次"><i-icon name="refresh" :size="14"></i-icon>重新检测</button>
+                  <span class="spacer"></span>
+                  <button class="btn btn-sm btn-ghost icon-only" title="上移" :disabled="i === 0" @click="reorder(v, 'up')"><i-icon name="arrow-up" :size="14"></i-icon></button>
+                  <button class="btn btn-sm btn-ghost icon-only" title="下移" :disabled="i === currentVideos.length - 1" @click="reorder(v, 'down')"><i-icon name="arrow-down" :size="14"></i-icon></button>
+                  <button class="btn btn-sm btn-ghost" @click="openMove(v)"><i-icon name="move" :size="14"></i-icon>改到其它日期</button>
+                  <button v-if="isElectron" class="btn btn-sm btn-ghost" @click="showInFolder(v)"><i-icon name="folder" :size="14"></i-icon>打开位置</button>
+                  <button v-else class="btn btn-sm btn-ghost" @click="copyServerPath(v)" title="复制这个视频在服务器上的路径"><i-icon name="copy" :size="14"></i-icon>复制路径</button>
+                  <button class="btn btn-sm btn-ghost danger" @click="removeVideo(v)"><i-icon name="trash" :size="14"></i-icon>移除</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="center-foot">
+            <span class="muted">{{ isElectron ? '把更多这一天的录像拖进窗口即可追加。' : '还有录像要加进来？用“选择文件夹”或“粘贴路径”。' }}</span>
+          </div>
+        </template>
+      </main>
+
+      <aside class="panel" v-if="current">
+        <div class="panel-head">
+          <h2>投稿信息</h2>
+          <span class="muted small">只影响 {{ current.date }} 这一天</span>
+        </div>
+        <div class="panel-body">
+          <div class="field">
+            <label class="field-label" for="f-title">标题<b class="count" :class="{ danger: titleCount > 80 }">{{ titleCount }}/80</b></label>
+            <input id="f-title" class="input" :value="form.title" maxlength="120" placeholder="稿件标题" @input="onField('title', $event.target.value)">
+            <div v-if="current.rendered && current.rendered.mode === 'separate'" class="muted small">独立投稿时每个视频的标题在主播档案的“独立投稿标题模板”里设置。</div>
+          </div>
+
+          <div class="field">
+            <label class="field-label">分区</label>
+            <div class="select-wrap full">
+              <select class="select" :value="String(form.tid)" @change="onField('tid', Number($event.target.value))">
+                <option v-if="!zoneOptions.length" :value="String(form.tid)">分区 {{ form.tid }}</option>
+                <option v-for="z in zoneOptions" :key="z.id" :value="String(z.id)">{{ z.label }}</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field">
+            <span class="field-label">标签<b class="count" :class="{ danger: tagChips.length > 10 }">{{ tagChips.length }}/10</b></span>
+            <div class="tags" @click="$refs.tagInput && $refs.tagInput.focus()">
+              <span v-for="(t, i) in tagChips" :key="t + i" class="chip chip-tag">{{ t }}<a class="chip-x" @click.stop="removeTag(i)">×</a></span>
+              <input ref="tagInput" v-model="tagInput" class="tag-input" :disabled="tagChips.length >= 10" placeholder="输入后回车添加" @keydown="onTagKey">
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="f-desc">简介<b class="count">{{ descCount }}/2000</b></label>
+            <textarea id="f-desc" class="input textarea" rows="8" :value="form.desc" placeholder="稿件简介" @input="onField('desc', $event.target.value)"></textarea>
+          </div>
+
+          <div class="field">
+            <span class="field-label">类型</span>
+            <div class="segmented">
+              <button class="seg" :class="{ on: Number(form.copyright) !== 2 }" @click="onField('copyright', 1)">自制</button>
+              <button class="seg" :class="{ on: Number(form.copyright) === 2 }" @click="onField('copyright', 2)">转载</button>
+            </div>
+            <input v-if="Number(form.copyright) === 2" class="input mt8" :value="form.source" placeholder="转载来源（网址或出处）" @input="onField('source', $event.target.value)">
+          </div>
+
+          <div class="field">
+            <span class="field-label">投稿方式</span>
+            <div class="segmented">
+              <button class="seg" :class="{ on: form.mode !== 'separate' }" @click="onField('mode', 'multi')">合并为多P稿件</button>
+              <button class="seg" :class="{ on: form.mode === 'separate' }" @click="onField('mode', 'separate')">每个视频单独投稿</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <a class="link" @click="moreOpen = !moreOpen">{{ moreOpen ? '收起更多选项' : '更多选项（自动态、封面、投稿开关）' }}</a>
+            <div v-if="moreOpen" class="more">
+              <label class="field-label" for="f-dynamic">自动态（投稿后发送的动态）</label>
+              <textarea id="f-dynamic" class="input textarea" rows="3" :value="form.dynamic" placeholder="可留空" @input="onField('dynamic', $event.target.value)"></textarea>
+              <div class="mt12">
+                <span class="field-label">封面</span>
+                <div v-if="form.cover" class="cover-row"><img class="cover-thumb" :src="form.cover" referrerpolicy="no-referrer" alt=""><a class="link" @click="clearCover">改用自动封面</a></div>
+                <button v-else class="btn btn-sm" @click="pickCover"><i-icon name="image" :size="14"></i-icon>选择封面图片</button>
+              </div>
+              <div class="mt12">
+                <span class="field-label">投稿开关（默认跟随主播档案，改了只影响这一天）</span>
+                <div class="flags mt8">
+                  <span class="flag-item">
+                    <label class="check"><input type="checkbox" :checked="!!form.noReprint" @change="onField('noReprint', $event.target.checked ? 1 : 0)">禁止转载</label>
+                    <a v-if="isOverridden('noReprint')" class="link small" @click="resetField('noReprint')">恢复</a>
+                  </span>
+                  <span class="flag-item">
+                    <label class="check"><input type="checkbox" :checked="!!form.isOnlySelf" @change="onField('isOnlySelf', $event.target.checked ? 1 : 0)">仅自己可见</label>
+                    <a v-if="isOverridden('isOnlySelf')" class="link small" @click="resetField('isOnlySelf')">恢复</a>
+                  </span>
+                  <span class="flag-item">
+                    <label class="check"><input type="checkbox" :checked="!!form.upCloseReply" @change="onField('upCloseReply', $event.target.checked ? 1 : 0)">关闭评论</label>
+                    <a v-if="isOverridden('upCloseReply')" class="link small" @click="resetField('upCloseReply')">恢复</a>
+                  </span>
+                  <span class="flag-item">
+                    <label class="check"><input type="checkbox" :checked="!!form.upCloseDanmu" @change="onField('upCloseDanmu', $event.target.checked ? 1 : 0)">关闭弹幕</label>
+                    <a v-if="isOverridden('upCloseDanmu')" class="link small" @click="resetField('upCloseDanmu')">恢复</a>
+                  </span>
+                </div>
+                <div class="row mt8">
+                  <span class="muted small">定时发布：提交后</span>
+                  <input class="input inline" type="number" min="0" max="720" :value="form.scheduleHours || 0" @input="onScheduleHours">
+                  <span class="muted small">小时（0 = 立即发布）</span>
+                  <a v-if="isOverridden('scheduleHours')" class="link small" @click="resetField('scheduleHours')">恢复</a>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="currentUnknown.length" class="notice notice-warn">
+            <i-icon name="alert" :size="14"></i-icon>
+            <div>有占位符没被识别：{{ currentUnknown.join('、') }}。请到主播档案里检查。</div>
+          </div>
+          <div v-if="current.overridden && current.overridden.length" class="notice notice-info">
+            <i-icon name="info" :size="14"></i-icon>
+            <div>这一天有 {{ current.overridden.length }} 项不跟随主播档案。<a class="link" @click="resetFields">恢复跟随</a></div>
+          </div>
+        </div>
+        <div class="panel-foot">
+          <button class="btn btn-primary btn-block" @click="uploadDate(current.date)" :disabled="current.upload && ['running', 'queued'].includes(current.upload.state)"><i-icon name="upload" :size="16"></i-icon>上传 {{ current.date }} 这一天</button>
+          <div class="muted small center-text" v-if="current.summary.fail">{{ failHint }}</div>
+          <div class="muted small center-text" v-else-if="current.summary.unchecked">还有 {{ current.summary.unchecked }} 个视频没检测完。</div>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="statusbar">
+      <div class="status-left">
+        <span v-if="runtime.checkActive" class="status-item"><span class="spinner"></span>正在检测<template v-if="runtime.checkQueued">，队列 {{ runtime.checkQueued }}</template> <a class="link" @click="cancelCheck">取消</a></span>
+        <span v-else class="status-item muted">检测：空闲</span>
+        <span class="status-sep"></span>
+        <span v-if="activeUpload" class="status-item"><span class="spinner"></span>上传 {{ activeUpload.date }} · {{ uploadPct(activeUpload) }}% <a class="link" @click="cancelUpload(activeUpload.date)">取消</a></span>
+        <span v-else class="status-item muted">上传：空闲</span>
+        <span v-if="runtime.uploadQueue && runtime.uploadQueue.length" class="status-item">队列 {{ runtime.uploadQueue.length }} 个</span>
+        <span v-if="totalStats.fixing" class="status-item">{{ totalStats.fixing }} 个修复中</span>
+        <span v-if="monitor && (monitor.running || monitor.waiting)" class="status-item monitor-indicator"><span class="spinner" :class="{ amber: monitor.waiting }"></span>文件夹监控<template v-if="monitor.waiting">：等待定时开始</template><template v-else>：{{ monitor.emptyRounds }}/{{ monitor.config.maxEmptyChecks }} · 下次 {{ fmtTime(monitor.nextCheckAt) }} · 已添加 {{ monitor.addedFiles.length }}</template> <a class="link" @click="openMonitor">查看</a><a class="link" @click="stopMonitor">停止</a></span>
+      </div>
+      <div class="status-right">
+        <span v-if="toolsInfo && (!toolsInfo.ffmpeg || !toolsInfo.ffprobe)" class="status-item danger">找不到 ffmpeg / ffprobe，请在设置里指定</span>
+        <a class="link" @click="logOpen = !logOpen"><i-icon name="list" :size="14"></i-icon>日志</a>
+      </div>
+    </footer>
+
+    <section v-if="logOpen" class="logpanel">
+      <div class="logpanel-head">
+        <span>运行日志</span>
+        <span class="spacer"></span>
+        <a class="link" @click="clearLogs">清空</a>
+        <a class="link" @click="logOpen = false">关闭</a>
+      </div>
+      <div class="logpanel-body" ref="logBody">
+        <div v-for="(l, i) in logs" :key="l.at + '-' + i" class="log-line" :class="'log-' + l.level"><span class="log-time">{{ timeText(l.at) }}</span>{{ l.msg }}</div>
+        <div v-if="!logs.length" class="muted">暂无日志</div>
+      </div>
+    </section>
+  </div>
+
+  <div v-show="dragOver" class="drop-overlay">
+    <div class="drop-box"><i-icon name="import" :size="42"></i-icon><div class="drop-title">{{ isElectron ? '松开鼠标，导入视频' : '网页版不能直接拖入你电脑上的文件' }}</div><div class="drop-sub">{{ isElectron ? '会自动按日期分组' : '请用“选择文件夹”从服务器（NAS）上导入' }}</div></div>
+  </div>
+
+  <div v-if="modal" class="modal-mask" @click.self="closeModal">
+    <div class="modal" :class="'modal-' + modal">
+
+      <template v-if="modal === 'accounts'">
+        <div class="modal-head"><h3>账号管理</h3><button class="icon-btn" @click="closeModal"><i-icon name="x"></i-icon></button></div>
+        <div class="modal-body">
+          <p class="muted small">可以同时保存多个 B 站账号的登录信息，投稿时用的是打「✓」的当前账号。点头像或名字切换；不需要的账号可以删掉（只删登录信息，不影响已投稿的稿件）。</p>
+          <div class="acct-list" v-if="runtimeAccounts.length">
+            <div v-for="a in runtimeAccounts" :key="a.uid" class="account-row" :class="{ active: a.uid === activeUid }">
+              <img class="avatar" :src="a.account.face" referrerpolicy="no-referrer" alt="">
+              <div class="account-row-main">
+                <div class="account-row-name"><b>{{ a.account.uname }}</b><span v-if="a.uid === activeUid" class="badge badge-ok">当前使用</span></div>
+                <div class="muted small">UID {{ a.uid }}</div>
+              </div>
+              <button v-if="a.uid !== activeUid" class="btn btn-sm" @click="switchAccount(a.uid)">切换到这个</button>
+              <button class="icon-btn" @click="removeAccount(a.uid)" title="删除这个账号的登录信息"><i-icon name="trash" :size="14"></i-icon></button>
+            </div>
+          </div>
+          <p v-else class="muted">还没有保存任何账号。</p>
+          <div class="mt8">
+            <button class="btn btn-primary btn-sm" @click="openLogin"><i-icon name="user" :size="14"></i-icon>添加账号（扫码 / Cookie）</button>
+          </div>
+        </div>
+      </template>
+
+      <template v-if="modal === 'login'">
+        <div class="modal-head"><h3>登录 B 站</h3><button class="icon-btn" @click="closeModal"><i-icon name="x"></i-icon></button></div>
+        <div class="modal-body">
+          <div class="login-wrap">
+            <div class="login-qr">
+              <div class="qr-box">
+                <img v-if="login.image" :src="login.image" alt="登录二维码">
+                <div v-else class="qr-loading"><span class="spinner"></span></div>
+              </div>
+              <div class="login-status" :class="'login-' + login.status">{{ login.error || login.message || '请用 B 站 App 扫码' }}</div>
+              <button class="btn btn-sm" :disabled="login.busy" @click="startQr"><i-icon name="refresh" :size="14"></i-icon>刷新二维码</button>
+            </div>
+            <div class="login-alt">
+              <p class="muted small">登录信息只保存在这台电脑上，不会发送给 B 站以外的任何服务器。</p>
+              <div class="field-title">用浏览器 Cookie 登录</div>
+              <textarea v-model="login.cookieText" class="input textarea" rows="4" placeholder="在浏览器登录 bilibili.com 后复制 Cookie 粘贴到这里（需包含 SESSDATA、bili_jct、DedeUserID）"></textarea>
+              <button class="btn btn-sm mt8" :disabled="login.busy || !login.cookieText" @click="importCookie">用 Cookie 登录</button>
+              <div class="field-title mt16">导入 biliup 的登录文件</div>
+              <button class="btn btn-sm" :disabled="login.busy" @click="importLoginFile"><i-icon name="import" :size="14"></i-icon>选择 cookie.json</button>
+              <p class="muted small mt8">如果你已经在用 biliup / biliup-app，可以直接选它的登录文件（users/&lt;uid&gt;/cookie.json）。</p>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <template v-else-if="modal === 'profile' && profileDraft">
+        <div class="modal-head"><h3>{{ profileEditingId ? '编辑主播档案' : '新建主播档案' }}</h3><button class="icon-btn" @click="closeModal"><i-icon name="x"></i-icon></button></div>
+        <div class="modal-body profile-body">
+          <div class="profile-form">
+            <div class="grid2">
+              <label class="field"><span class="field-label">主播名</span><input class="input" v-model="profileDraft.name" @input="onProfileChange" placeholder="例如：某某"></label>
+              <label class="field"><span class="field-label">房间号（可选）</span><input class="input" v-model="profileDraft.room"></label>
+            </div>
+            <label class="field"><span class="field-label">标题模板</span><textarea ref="tpl_titleTemplate" class="input textarea" rows="2" v-model="profileDraft.titleTemplate" @input="onProfileChange" @focus="rememberTemplate('tpl_titleTemplate')"></textarea></label>
+            <label class="field"><span class="field-label">独立投稿时的标题模板（每个视频一个稿件）</span><textarea ref="tpl_separateTitleTemplate" class="input textarea" rows="2" v-model="profileDraft.separateTitleTemplate" @input="onProfileChange" @focus="rememberTemplate('tpl_separateTitleTemplate')"></textarea></label>
+            <label class="field"><span class="field-label">简介模板</span><textarea ref="tpl_descTemplate" class="input textarea" rows="5" v-model="profileDraft.descTemplate" @input="onProfileChange" @focus="rememberTemplate('tpl_descTemplate')"></textarea></label>
+            <label class="field"><span class="field-label">标签模板（逗号分隔）</span><input ref="tpl_tagsTemplate" class="input" v-model="profileDraft.tagsTemplate" @input="onProfileChange" @focus="rememberTemplate('tpl_tagsTemplate')"></label>
+            <label class="field"><span class="field-label">自动态模板</span><textarea ref="tpl_dynamicTemplate" class="input textarea" rows="2" v-model="profileDraft.dynamicTemplate" @input="onProfileChange" @focus="rememberTemplate('tpl_dynamicTemplate')"></textarea></label>
+            <div class="grid2">
+              <label class="field"><span class="field-label">默认分区</span>
+                <div class="select-wrap full"><select class="select" v-model.number="profileDraft.tid"><option v-for="z in zoneOptions" :key="z.id" :value="z.id">{{ z.label }}</option><option v-if="!zoneOptions.length" :value="profileDraft.tid">分区 {{ profileDraft.tid }}</option></select></div></label>
+              <div class="field"><span class="field-label">默认投稿方式</span>
+                <div class="segmented">
+                  <button class="seg" :class="{ on: profileDraft.mode !== 'separate' }" @click="profileDraft.mode = 'multi'">多P合并</button>
+                  <button class="seg" :class="{ on: profileDraft.mode === 'separate' }" @click="profileDraft.mode = 'separate'">单独投稿</button>
+                </div></div>
+            </div>
+            <div class="field"><span class="field-label">默认类型</span>
+              <div class="segmented">
+                <button class="seg" :class="{ on: Number(profileDraft.copyright) !== 2 }" @click="profileDraft.copyright = 1">自制</button>
+                <button class="seg" :class="{ on: Number(profileDraft.copyright) === 2 }" @click="profileDraft.copyright = 2">转载</button>
+              </div>
+              <input v-if="Number(profileDraft.copyright) === 2" class="input mt8" v-model="profileDraft.source" placeholder="转载来源"></div>
+            <div class="field"><span class="field-label">直播标题（可选，填了才能用 {title} 占位符）</span><input class="input" v-model="profileDraft.topicTitle"></div>
+            <div class="field">
+              <span class="field-label">投稿选项</span>
+              <div class="flags">
+                <label class="check"><input type="checkbox" :checked="!!profileDraft.noReprint" @change="profileDraft.noReprint = $event.target.checked ? 1 : 0">禁止转载</label>
+                <label class="check"><input type="checkbox" :checked="!!profileDraft.isOnlySelf" @change="profileDraft.isOnlySelf = $event.target.checked ? 1 : 0">仅自己可见</label>
+                <label class="check"><input type="checkbox" :checked="!!profileDraft.upCloseReply" @change="profileDraft.upCloseReply = $event.target.checked ? 1 : 0">关闭评论</label>
+                <label class="check"><input type="checkbox" :checked="!!profileDraft.upCloseDanmu" @change="profileDraft.upCloseDanmu = $event.target.checked ? 1 : 0">关闭弹幕</label>
+              </div>
+              <div class="row mt8"><span class="muted small">定时发布：提交后</span><input class="input inline" type="number" min="0" max="720" v-model.number="profileDraft.scheduleHours"><span class="muted small">小时（0 = 立即发布）</span></div>
+            </div>
+            <label class="check" v-if="current"><input type="checkbox" v-model="applyProfileToDate">把当前选中的 {{ current.date }} 改用这个档案</label>
+          </div>
+          <div class="profile-side">
+            <div class="field-title">点击插入占位符</div>
+            <div class="ph-list">
+              <span v-for="p in placeholders" :key="p.key" class="chip chip-ph" :title="p.tip" @click="lastTemplateRef && insertInto(lastTemplateRef, '{' + p.key + '}')">{{ p.key }}</span>
+            </div>
+            <p class="muted small">先点一下要插入的模板输入框，再点占位符。日期类占位符支持偏移，例如 <code>{date|-1}</code> 表示前一天。</p>
+            <div class="field-title mt12">效果预览<span v-if="selectedDate" class="muted"> · {{ selectedDate }}</span></div>
+            <div v-if="profilePreview" class="preview">
+              <div class="preview-title">{{ profilePreview.title }}</div>
+              <div class="preview-tags">{{ profilePreview.tag }}</div>
+              <pre class="preview-desc">{{ profilePreview.desc }}</pre>
+              <div v-if="profilePreview.unknownPlaceholders.length" class="notice notice-warn"><i-icon name="alert" :size="14"></i-icon><div>未识别：{{ profilePreview.unknownPlaceholders.join('、') }}</div></div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button v-if="profileEditingId" class="btn btn-ghost danger" @click="deleteProfile">删除档案</button>
+          <span class="spacer"></span>
+          <button class="btn btn-ghost" @click="closeModal">取消</button>
+          <button class="btn btn-primary" @click="saveProfile">保存档案</button>
+        </div>
+      </template>
+
+      <template v-else-if="modal === 'settings'">
+        <div class="modal-head"><h3>设置</h3><button class="icon-btn" @click="closeModal"><i-icon name="x"></i-icon></button></div>
+        <div class="modal-body">
+          <div class="field-title">检测</div>
+          <label class="field"><span class="field-label">时间戳跳变的判定阈值</span>
+            <div class="select-wrap full"><select class="select" v-model.number="settingsDraft.jumpMs"><option v-for="o in jumpOptions" :key="o.value" :value="o.value">{{ o.label }}</option></select></div>
+            <div class="muted small">相邻两帧间隔超过这个值就算“跳变”。B 站的具体标准没有公开，数值越小检查越严、越不容易在上传后才发现问题。时间戳回退不管多少都算问题。</div></label>
+          <label class="field"><span class="field-label">日切：凌晨几点之前算前一天</span>
+            <div class="select-wrap full"><select class="select" v-model.number="settingsDraft.dayBoundaryHour"><option :value="0">不启用（按文件名里的日期）</option><option v-for="h in [1,2,3,4,5,6,7,8]" :key="h" :value="h">{{ h }} 点之前算前一天</option></select></div></label>
+          <label class="check"><input type="checkbox" v-model="settingsDraft.autoCheckOnAdd">导入后自动开始检测</label>
+
+          <div class="field-title mt16">上传</div>
+          <div class="grid2">
+            <label class="field"><span class="field-label">分片并发数</span><input class="input" type="number" min="1" max="12" v-model.number="settingsDraft.concurrency"></label>
+            <label class="field"><span class="field-label">上传线路</span>
+              <div class="select-wrap full"><select class="select" v-model="settingsDraft.line"><option value="auto">自动测速</option><option v-for="l in lineOptions.slice(1)" :key="l" :value="l">{{ l }}</option></select></div></label>
+          </div>
+          <label class="field"><span class="field-label">代理（可选，例如 http://127.0.0.1:7890）</span><input class="input" v-model="settingsDraft.proxy" placeholder="留空表示直连"></label>
+
+          <div class="field-title mt16">修复</div>
+          <div class="grid2">
+            <label class="field"><span class="field-label">重新压制用的编码器</span>
+              <div class="select-wrap full"><select class="select" v-model="settingsDraft.encoder"><option v-for="o in encoderOptions" :key="o.value" :value="o.value">{{ o.label }}</option></select></div></label>
+            <label class="field"><span class="field-label">画质</span>
+              <div class="select-wrap full"><select class="select" v-model="settingsDraft.quality"><option v-for="o in qualityOptions" :key="o.value" :value="o.value">{{ o.label }}</option></select></div></label>
+          </div>
+          <label class="field"><span class="field-label">修复后的文件保存到</span>
+            <div class="row"><input class="input" v-model="settingsDraft.outputDir" placeholder="留空 = 与原视频同一个文件夹"><button class="btn btn-sm" @click="pickDir('outputDir')">选择</button></div></label>
+
+          <template v-if="!isElectron && appInfo && appInfo.authRequired">
+            <div class="field-title mt16">访问密码</div>
+            <div v-if="appInfo.passwordFromEnv" class="muted small">访问密码由环境变量 BILI_DAILY_PASSWORD 指定，修改环境变量并重建容器后生效。</div>
+            <template v-else>
+              <div class="grid2">
+                <label class="field"><span class="field-label">新的访问密码（至少 4 位）</span><input class="input" type="password" v-model="accessForm.next" autocomplete="new-password"></label>
+                <label class="field"><span class="field-label">再输一次</span><input class="input" type="password" v-model="accessForm.repeat" autocomplete="new-password"></label>
+              </div>
+              <div class="row mt8">
+                <button class="btn btn-sm" :disabled="accessForm.next.length < 4" @click="saveAccessPassword">修改访问密码</button>
+                <span class="small" :class="accessForm.ok ? 'ok-text' : 'danger'">{{ accessForm.message }}</span>
+              </div>
+            </template>
+          </template>
+
+          <div class="field-title mt16">工具</div>
+          <label class="field"><span class="field-label">ffmpeg / ffprobe 所在目录</span>
+            <div class="row"><input class="input" v-model="settingsDraft.ffmpegDir" placeholder="留空 = 使用软件自带的"><button class="btn btn-sm" @click="pickDir('ffmpegDir')">选择</button></div></label>
+          <div v-if="toolsInfo" class="muted small tool-status">
+            <div>ffmpeg：{{ toolsInfo.ffmpeg || '未找到' }}</div>
+            <div>ffprobe：{{ toolsInfo.ffprobe || '未找到' }}</div>
+            <div>可用编码器：<template v-if="toolsInfo.encoders">{{ ['libx264', 'nvenc', 'qsv', 'amf'].filter(k => toolsInfo.encoders[k]).join('、') }}</template><template v-else>未知</template></div>
+          </div>
+          <div class="row mt8"><span class="muted small">数据保存位置：{{ appInfo && appInfo.dataDir }}<template v-if="appInfo && appInfo.portable">（便携模式）</template></span><button v-if="isElectron" class="btn btn-sm btn-ghost" @click="openDataDir">打开</button><a v-else-if="appInfo && appInfo.authRequired" class="link small" @click="accessLogout">退出这个浏览器的登录</a></div>
+        </div>
+        <div class="modal-foot">
+          <span class="spacer"></span>
+          <button class="btn btn-ghost" @click="closeModal">取消</button>
+          <button class="btn btn-primary" @click="saveSettings">保存设置</button>
+        </div>
+      </template>
+
+      <template v-else-if="modal === 'monitor'">
+        <div class="modal-head"><h3>文件夹监控</h3><button class="icon-btn" @click="closeModal"><i-icon name="x"></i-icon></button></div>
+        <div class="modal-body">
+          <div v-if="!monitor || (!monitor.running && !monitor.waiting)" class="notice notice-info">
+            <i-icon name="info" :size="15"></i-icon>
+            <div class="wide">
+              <b>文件夹监控功能：</b>
+              <ul class="help-list">
+                <li>选择监控文件夹，按设定间隔自动检测新增的视频文件；</li>
+                <li>文件大小连续若干次不变（录制完成）后才加入；</li>
+                <li>新视频自动按文件名里的日期归到对应模板，并检测时间戳；</li>
+                <li v-if="monitorDraft.autoUpload">连续 {{ monitorDraft.maxEmptyChecks }} 次检测没有新文件后，{{ monitorDraft.uploadMode === 'multi' ? '自动把每个视频单独投稿' : '自动把每个日期的视频合并成一个稿件投稿' }}（检测到还有文件在写入会重新计数）。</li>
+                <li v-else>连续 {{ monitorDraft.maxEmptyChecks }} 次检测没有新文件后监控结束，不会自动投稿。</li>
+              </ul>
+            </div>
+          </div>
+
+          <template v-if="!monitor || (!monitor.running && !monitor.waiting)">
+            <div class="field">
+              <span class="field-label">监控文件夹</span>
+              <div class="folder-box">
+                <div v-if="!monitorDraft.folders.length" class="muted">尚未选择监控文件夹</div>
+                <div v-else class="folder-tags">
+                  <span v-for="(f, i) in monitorDraft.folders" :key="f" class="chip chip-tag" :title="f">{{ shortPath(f) }}<a class="chip-x" @click="removeMonitorFolder(i)">×</a></span>
+                </div>
+                <div class="row mt8">
+                  <button class="btn btn-sm btn-primary" @click="addMonitorFolder"><i-icon name="folder" :size="14"></i-icon>添加文件夹</button>
+                  <input v-model="monitorPathInput" class="input inline grow" placeholder="或粘贴文件夹路径后点添加" @keydown.enter.prevent="addMonitorPath">
+                  <button class="btn btn-sm" :disabled="!monitorPathInput.trim()" @click="addMonitorPath">添加</button>
+                  <button v-if="monitorDraft.folders.length" class="btn btn-sm" @click="monitorDraft.folders = []">清空全部</button>
+                </div>
+              </div>
+            </div>
+            <div class="grid2">
+              <label class="field"><span class="field-label">检测间隔时间（秒）</span><input class="input" type="number" min="5" max="3600" v-model.number="monitorDraft.intervalSec"><span class="muted small">范围 5 – 3600 秒（1 小时）</span></label>
+              <label class="field"><span class="field-label">稳定检测次数</span><input class="input" type="number" min="0" max="5" v-model.number="monitorDraft.stableCount"><span class="muted small">文件大小连续相同几次后才添加，0 表示不检测直接添加</span></label>
+              <label class="field"><span class="field-label">连续无新文件次数</span><input class="input" type="number" min="1" max="20" v-model.number="monitorDraft.maxEmptyChecks"><span class="muted small">连续这么多次检测没有新文件、也没有还在写入的文件，就结束监控并提交</span></label>
+              <label class="field"><span class="field-label">最小文件大小（MB）</span><input class="input" type="number" min="0" v-model.number="monitorDraft.minFileSizeMb"><span class="muted small">过滤小于此大小的文件，0 为不过滤</span></label>
+            </div>
+            <div class="field">
+              <span class="field-label">新视频归到哪个主播档案</span>
+              <div class="select-wrap full"><select class="select" v-model="monitorDraft.profileId"><option v-if="!profiles.length || monitorDraft.profileId == null" :value="null">默认档案（还没有档案时自动新建）</option><option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option></select></div>
+            </div>
+            <div class="field">
+              <label class="check"><input type="checkbox" v-model="monitorDraft.recursive">包含子文件夹</label>
+              <label class="check"><input type="checkbox" v-model="monitorDraft.onlyNew">只处理监控开始后新增（或还在写入）的文件</label>
+            </div>
+            <div class="field">
+              <label class="check"><input type="checkbox" v-model="monitorDraft.enableIgnore">启用正则表达式过滤（匹配到的文件名会被忽略）</label>
+              <template v-if="monitorDraft.enableIgnore">
+                <input class="input" v-model="monitorDraft.ignoreRegex" placeholder="例如：^.*_temp\.|\.tmp$" :class="{ 'input-error': !regexTestResult.ok }">
+                <div v-if="!regexTestResult.ok" class="danger small mt8">{{ regexTestResult.text }}</div>
+                <div v-else class="row mt8"><input class="input inline grow" v-model="regexTest" placeholder="输入文件名测试是否会被忽略，例如 video_temp.mp4"><span class="badge" :class="regexTestResult.match ? 'badge-danger' : 'badge-ok'">{{ regexTestResult.text }}</span></div>
+              </template>
+            </div>
+            <div class="field">
+              <label class="check"><input type="checkbox" v-model="monitorDraft.autoUpload">自动提交</label>
+              <span class="muted small">检测通过的视频自动投稿</span>
+              <template v-if="monitorDraft.autoUpload">
+                <div class="mt8"><span class="field-label">提交模式</span>
+                  <div class="segmented">
+                    <button class="seg" :class="{ on: monitorDraft.uploadMode === 'single' }" @click="monitorDraft.uploadMode = 'single'">单稿件模式</button>
+                    <button class="seg" :class="{ on: monitorDraft.uploadMode === 'multi' }" @click="monitorDraft.uploadMode = 'multi'">多稿件模式</button>
+                  </div>
+                  <div class="muted small mt8">单稿件：监控结束后，每个日期的视频合并成一个多P稿件提交；多稿件：每个视频检测通过后立刻单独投稿一条稿件。</div>
+                </div>
+                <label class="check mt8"><input type="checkbox" v-model="monitorDraft.autoFix">发现时间戳跳变时自动修复，修复通过后再投稿</label>
+              </template>
+            </div>
+            <div class="field">
+              <label class="check"><input type="checkbox" v-model="monitorDraft.delayedStart">定时开始</label>
+              <input v-if="monitorDraft.delayedStart" type="datetime-local" class="input inline" v-model="monitorDraft.startTime">
+              <label class="check"><input type="checkbox" v-model="monitorAutoStartFlag">软件启动后自动按上次的设置开始监控</label>
+            </div>
+          </template>
+
+          <div v-else class="monitor-status">
+            <div class="monitor-head"><span class="spinner" :class="{ amber: monitor.waiting }"></span><b>{{ monitor.waiting ? '等待定时开始…' : '正在监控中…' }}</b><span v-if="monitor.waiting && monitor.startAt" class="muted">预定 {{ fmtDateTime(monitor.startAt) }} 开始，距离开始还有 {{ countdown(monitor.startAt) }}</span></div>
+            <ul class="folder-list"><li v-for="f in monitor.config.folders" :key="f">{{ f }}</li></ul>
+            <p class="muted">监控配置：{{ monitorConfigText(monitor.config) }}</p>
+            <template v-if="monitor.running">
+              <p>检测轮数：{{ monitor.emptyRounds }} / {{ monitor.config.maxEmptyChecks }}<span class="muted">（已检测 {{ monitor.round }} 轮）</span></p>
+              <p>下次检测：{{ fmtTime(monitor.nextCheckAt) }}</p>
+              <p>已添加文件：{{ monitor.addedFiles.length }} 个</p>
+            </template>
+            <div v-if="monitor.lastResult" class="mt12">
+              <b>最近检测结果：</b>
+              <ul class="help-list">
+                <li v-if="monitor.lastResult.stableFiles.length">已添加稳定文件：{{ monitor.lastResult.stableFiles.join('、') }}</li>
+                <li v-else-if="monitor.lastResult.pending">有 {{ monitor.lastResult.pending }} 个文件还在写入，等大小稳定后再加入</li>
+                <li v-else>本次检测无新增稳定文件</li>
+              </ul>
+            </div>
+            <div v-if="monitor.addedFiles.length" class="mt12">
+              <b>已添加的视频（{{ monitor.addedFiles.length }}）：</b>
+              <ul class="help-list"><li v-for="n in monitor.addedFiles" :key="n">{{ n }}</li></ul>
+            </div>
+            <p v-if="monitor.lastError" class="danger mt12">最近错误：{{ monitor.lastError }}</p>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <template v-if="!monitor || (!monitor.running && !monitor.waiting)">
+            <span class="spacer"></span>
+            <button class="btn btn-ghost" @click="closeModal">取消</button>
+            <button class="btn btn-primary" :disabled="!monitorDraft.folders.length || (monitorDraft.delayedStart && !monitorDraft.startTime)" @click="monitorDraft.delayedStart ? scheduleMonitor() : startMonitor()">{{ monitorDraft.delayedStart ? '设置定时开始' : '开始监控' }}</button>
+          </template>
+          <template v-else-if="monitor.waiting">
+            <span class="spacer"></span>
+            <button class="btn" @click="cancelMonitorSchedule">取消定时</button>
+            <button class="btn btn-primary" @click="startMonitorNow">立即开始</button>
+          </template>
+          <template v-else>
+            <span class="spacer"></span>
+            <button class="btn btn-ghost" @click="closeModal">后台运行</button>
+            <button class="btn btn-primary" @click="stopMonitor">停止监控</button>
+          </template>
+        </div>
+      </template>
+
+      <template v-else-if="modal === 'picker'">
+        <div class="modal-head"><h3>{{ picker.title }}</h3><button class="icon-btn" @click="closePicker(null)"><i-icon name="x"></i-icon></button></div>
+        <div class="modal-body">
+          <div class="muted small">这里列出的是<b>服务器（NAS，或运行软件的那台电脑）上的文件夹</b>，不是你浏览器所在的电脑。</div>
+          <div class="row mt8">
+            <button class="btn btn-sm" :disabled="picker.loading || (!picker.parent && picker.path)" @click="pickerUp" title="上级文件夹"><i-icon name="arrow-up" :size="14"></i-icon>上级</button>
+            <input class="input grow" v-model="picker.pathInput" placeholder="输入服务器上的路径，例如 /recordings/某某主播" @keydown.enter.prevent="pickerGo">
+            <button class="btn btn-sm" :disabled="picker.loading" @click="pickerGo">转到</button>
+          </div>
+          <div v-if="picker.error" class="danger small mt8">{{ picker.error }}</div>
+          <div v-if="picker.loading" class="muted small mt12">正在读取…</div>
+          <div v-else-if="!picker.path" class="mt12">
+            <div class="muted small">从哪里开始：</div>
+            <div class="picker-list">
+              <a v-for="r in (picker.suggested.length ? picker.suggested : picker.roots)" :key="r" class="picker-item" @click="pickerLoad(r)"><i-icon name="folder" :size="15"></i-icon><span>{{ r }}</span></a>
+            </div>
+          </div>
+          <div v-else class="picker-list mt12">
+            <a v-for="d in picker.dirs" :key="d.path" class="picker-item" @click="pickerEnter(d)" title="进入这个文件夹"><i-icon name="folder" :size="15"></i-icon><span>{{ d.name }}</span></a>
+            <a v-for="f in picker.files" :key="f.path" class="picker-item picker-file" @click="pickerPickFile(f)" :title="picker.mode === 'import' ? '导入这个文件' : '选择这个文件'"><i-icon :name="picker.fileKind === 'image' ? 'image' : 'film'" :size="15"></i-icon><span>{{ f.name }}</span><span class="muted small picker-size">{{ fmtSize(f.size) }}</span></a>
+            <div v-if="!picker.dirs.length && !picker.files.length" class="muted small">这个文件夹里没有子文件夹，也没有可用的文件</div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <span class="spacer"></span>
+          <button class="btn btn-ghost" @click="closePicker(null)">取消</button>
+          <button class="btn btn-primary" :disabled="!picker.path || picker.loading" @click="pickerConfirm">{{ picker.mode === 'import' ? '导入当前整个文件夹' : '选择当前文件夹' }}</button>
+        </div>
+      </template>
+
+      <template v-else-if="modal === 'move'">
+        <div class="modal-head"><h3>改到其它日期</h3><button class="icon-btn" @click="closeModal"><i-icon name="x"></i-icon></button></div>
+        <div class="modal-body">
+          <p class="muted">选一个已有的日期，或者输入一个新日期。被移动的视频会按新日期生成/并入模板。</p>
+          <div class="move-list">
+            <label v-for="t in moveCandidates()" :key="t.date" class="move-item" :class="{ on: moveState.date === t.date }">
+              <input type="radio" name="move-date" :value="t.date" v-model="moveState.date">{{ t.date }} <span class="muted">{{ weekday(t.date) }} · {{ t.summary.total }} 个视频</span>
+            </label>
+            </div>
+            <div class="row mt12"><span class="muted">或者新日期：</span><input type="date" class="input inline" v-model="moveState.date"></div>
+        </div>
+        <div class="modal-foot">
+          <span class="spacer"></span>
+          <button class="btn btn-ghost" @click="closeModal">取消</button>
+          <button class="btn btn-primary" :disabled="!moveState.date" @click="confirmMove">移动</button>
+        </div>
+      </template>
+
+      <template v-else-if="modal === 'rename' && renameState">
+        <div class="modal-head"><h3>批量重命名</h3><button class="icon-btn" @click="closeModal"><i-icon name="x"></i-icon></button></div>
+        <div class="modal-body">
+          <p class="muted">给视频文件名批量加上前缀（比如主播名），方便归档管理。默认应用到全部 {{ dates.length }} 个日期的所有视频；不想全改的话可以勾选只处理当前这一天。会直接重命名硬盘上的文件，日期分组不受影响——文件名里的日期还在原处。</p>
+          <div class="field">
+            <span class="field-label">文件名前缀<b class="count">{{ renamePreviewCount }}/{{ renameIds.length }}</b></span>
+            <div class="row">
+              <input class="input grow" v-model="renameState.prefix" placeholder="例如：某某主播" @input="renamePreviewSeq++">
+              <button class="btn btn-sm" @click="renameUseFolderName" title="用视频所在文件夹的名字作为前缀">用文件夹名</button>
+              <button class="btn btn-sm" @click="renameUseProfile" title="用当前主播档案的名字作为前缀">用主播名</button>
+            </div>
+            <div class="muted small mt8">支持占位符：<code>{streamer}</code> 主播名、<code>{date}</code> 日期（如 <code>2025-11-30</code>）、<code>{date_compact}</code>（如 <code>20251130</code>）。已经带新前缀的文件会自动跳过，不会重复添加。</div>
+          </div>
+          <div class="field">
+            <label class="check"><input type="checkbox" v-model="renameState.replaceOld">替换旧前缀（文件名开头已加过别的前缀，把它整体换掉而不是叠加）</label>
+            <div class="row mt8" v-if="renameState.replaceOld">
+              <input class="input grow" v-model="renameState.oldPrefix" placeholder="要换掉的旧前缀，例如：旧名字" @input="renamePreviewSeq++">
+              <button class="btn btn-sm" @click="detectOldPrefix" title="从当前预览的文件名开头猜一个旧前缀">自动识别</button>
+            </div>
+            <div class="muted small mt8" v-if="renameState.replaceOld">会先把文件名开头的旧前缀（连同后面的空格）剥掉，再加上新前缀。不带旧前缀的文件不受影响，仍按“直接加前缀”处理。</div>
+          </div>
+          <div class="field">
+            <label class="check"><input type="checkbox" v-model="renameState.onlyCurrent">只应用到当前这一天（{{ current.date }}，共 {{ current.videos.length }} 个文件）</label>
+          </div>
+          <div class="field" v-if="renameSamples.length">
+            <span class="field-label">效果预览</span>
+            <div class="rename-preview">
+              <div v-for="s in renameSamples" :key="s.id" class="rename-row">
+                <span class="rename-from" :title="s.from">{{ s.from }}</span>
+                <i-icon name="arrow-right" class="rename-arrow" :size="13"></i-icon>
+                <span class="rename-to" :title="s.to">{{ s.to }}</span>
+              </div>
+              <div v-if="renameIds.length > renameSamples.length" class="muted small">还有 {{ renameIds.length - renameSamples.length }} 个文件也会同样加上前缀。</div>
+            </div>
+          </div>
+          <div v-if="renameState.dry && renameState.dry.errors && renameState.dry.errors.length" class="danger small">{{ renameState.dry.errors[0] }}</div>
+        </div>
+        <div class="modal-foot">
+          <span class="spacer"></span>
+          <button class="btn btn-ghost" @click="closeModal">取消</button>
+          <button class="btn btn-primary" :disabled="!renameState.prefix.trim() || (renameState.replaceOld && !renameState.oldPrefix.trim()) || renameBusy" @click="confirmRename">{{ renameBusy ? '重命名中…' : `重命名 ${renameIds.length} 个文件` }}</button>
+        </div>
+      </template>
+
+      <template v-else-if="modal === 'import'">
+        <div class="modal-head"><h3>粘贴路径导入</h3><button class="icon-btn" @click="closeModal"><i-icon name="x"></i-icon></button></div>
+        <div class="modal-body">
+          <p class="muted">每行一个视频文件或文件夹的完整路径，例如 <code>D:\录播\某某主播</code>。</p>
+          <textarea v-model="importText" class="input textarea" rows="8" :placeholder="isElectron ? 'D:\\录播\\某某主播\\2025-11-30 19-30-00.flv' : '/recordings/某某主播/2025-11-30 19-30-00.flv'" v-focus></textarea>
+        </div>
+        <div class="modal-foot">
+          <span class="spacer"></span>
+          <button class="btn btn-ghost" @click="closeModal">取消</button>
+          <button class="btn btn-primary" :disabled="!importText.trim()" @click="confirmImportText">导入</button>
+        </div>
+      </template>
+
+      <template v-else-if="modal === 'help'">
+        <div class="modal-head"><h3>使用说明</h3><button class="icon-btn" @click="closeModal"><i-icon name="x"></i-icon></button></div>
+        <div class="modal-body help">
+          <h4>三步投稿</h4>
+          <ol>
+            <li><b>导入</b>：把某个主播的录像（文件或文件夹）拖进窗口。软件按文件名里的日期自动分组，<b>一个日期一个模板</b>，标题、简介、标签由主播档案的模板自动填好。</li>
+            <li><b>检测</b>：导入后会自动逐个视频检查时间戳。不能上传的视频会标红，并写明在第几分几秒跳变。点“无损快速修复”几秒即可修好（只改时间戳、不重新编码），修不好的再用“重新压制”。</li>
+            <li><b>上传</b>：点“上传这一天”或“上传全部”。检测不通过的日期会被拦住，不会白白上传。</li>
+          </ol>
+          <h4>关于“该视频内部存在时间戳跳变”</h4>
+          <p>这是 B 站在提交稿件时做的转码预检（错误码 21588）。报错里的 <code>bvc_check</code> 只给出有问题的分P序号（“0” 就是第 1 个），不会告诉你文件名。本软件在本地用同样的思路提前检查：同一路时间戳出现回退、或相邻间隔超过阈值，都算跳变。</p>
+          <p>如果上传后 B 站仍然报这个错，软件会在该日期下直接写出“第几个视频、哪个文件、原因”，并在对应视频上标红。</p>
+          <h4>在 NAS 上用（容器版）</h4>
+          <p>容器版在浏览器里使用，功能与桌面版相同，处理的是 NAS 上的录像。打开网页需要<b>访问密码</b>：第一次启动时自动生成，可以用 <code>docker logs</code> 查看；也可以用环境变量 <code>BILI_DAILY_PASSWORD</code> 指定。</p>
+          <ul>
+            <li>把录像所在的文件夹挂载进容器（例如挂到 <code>/recordings</code>），用“选择文件夹”在 NAS 上挑选。</li>
+            <li>登录信息和设置保存在挂载的数据目录（<code>/data</code>）里，升级、重建容器不会丢失。</li>
+            <li>文件夹监控会在容器（NAS）重启后自动继续（勾选“软件启动后自动开始监控”）。</li>
+          </ul>
+          <h4>文件夹监控：新录像自动投稿</h4>
+          <p>点左侧“文件夹监控”，选好录播软件保存录像的文件夹，再点“开始监控”。软件会按设定的间隔检查文件夹：<b>文件大小连续几次都不变</b>（说明录制结束了）才加入，自动按日期分组、检测时间戳，有问题自动修复；连续几次都没有新文件后自动投稿。关掉这个窗口也会在后台继续监控，状态栏里能看到进度。</p>
+          <ul>
+            <li><b>单稿件模式</b>：监控结束后，每个日期的视频合并成一个多P稿件；<b>多稿件模式</b>：每个视频检测通过后立刻单独投稿。</li>
+            <li>勾选“定时开始”可以预约开始时间；勾选“软件启动后自动开始”，下次打开软件就会按上次的设置继续监控。</li>
+            <li>检测到还有文件在写入时不会结束；文件加入后如果又变大了，会等它写完再重新检测，不会把半截文件传上去。</li>
+          </ul>
+          <h4>小提示</h4>
+          <ul>
+            <li>直播经常跨零点的话，在设置里把“日切”设为凌晨 6 点，后半夜的录像会归到前一天。</li>
+            <li>分错了日期：在视频上点“改到其它日期”。</li>
+            <li>在右侧修改标题/简介只影响那一天；要改所有日期，去“编辑档案”。</li>
+            <li>投稿过的视频会记住 BV 号，下次再拖进来会自动跳过。</li>
+          </ul>
+        </div>
+      </template>
+
+      <template v-else-if="modal === 'confirm' && confirmState">
+        <div class="modal-head"><h3>请确认</h3></div>
+        <div class="modal-body"><p>{{ confirmState.message }}</p></div>
+        <div class="modal-foot">
+          <span class="spacer"></span>
+          <button class="btn btn-ghost" @click="resolveConfirm(false)">取消</button>
+          <button class="btn btn-primary" @click="resolveConfirm(true)">{{ confirmState.okText }}</button>
+        </div>
+      </template>
+    </div>
+  </div>
+
+  <div class="toasts">
+    <div v-for="t in toasts" :key="t.id" class="toast" :class="'toast-' + t.type">
+      <i-icon :name="t.type === 'ok' ? 'check' : t.type === 'error' ? 'alert' : 'info'" :size="15"></i-icon><span>{{ t.message }}</span>
+    </div>
+  </div>
+</div>
+<script src="vendor/vue.global.prod.js"></script>
+<script src="bridge-web.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
