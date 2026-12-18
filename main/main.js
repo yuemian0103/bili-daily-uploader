@@ -245,13 +245,22 @@ function createWindow() {
 }
 
 async function runSmokeTest() {
+    // 打开弹窗 + 上传状态各渲染一遍；机器慢（杀毒软件扫描新 exe）时每一步都慢，给足时间
     const t = setTimeout(() => {
         console.error('SMOKE TEST TIMEOUT');
         app.exit(2);
-    }, 30000);
+    }, 90000);
     try {
         await new Promise((r) => setTimeout(r, 1200));
         const result = await win.webContents.executeJavaScript('window.__biliSmokeTest()');
+        // 上传相关的几种界面状态（排队中 / 上传中 / 投稿成功 / 失败）在真实渲染器里各渲染一遍，不联网。
+        // 只测打开弹窗不够：v1.1.0 开发时一点“上传”就因为渲染报错白屏，而当时的冒烟测试没有渲染过“上传中”。
+        try {
+            result.uploadUi = await win.webContents.executeJavaScript('window.__biliUploadUiTest ? window.__biliUploadUiTest() : null');
+        } catch (e) {
+            result.uploadUi = { ok: false, errors: [`没跑起来：${e && e.message ? e.message : String(e)}`] };
+        }
+        if (!result.uploadUi || !result.uploadUi.ok) result.ok = false;
         // 可选：--smoke-media=<视频路径> 用打包环境里的 ffmpeg / ffprobe 实际检测一个视频
         const mediaArg = process.argv.find((a) => a.startsWith('--smoke-media='));
         if (mediaArg) {

@@ -203,6 +203,49 @@ test('上传：同一天的两个主播分别投稿，各自是自己档案的�
     }
 });
 
+test('上传进度：不是每传一片就通知界面一次（隔一会儿报一次，传完时一定报满）', async () => {
+    // 界面每收到一次进度都要重绘整个视频列表；不节流的话 30 MB/s 就是每秒 30 次，视频多时界面会卡。
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-streamers-prog-'));
+    const mock = await startMockBili({ failMulti: false });
+    process.env.BILI_DAILY_API_BASE = `http://127.0.0.1:${mock.port}`;
+    const base = path.join(dir, '录播', '主播甲');
+    fs.mkdirSync(base, { recursive: true });
+    touchVideo(base, '2023-11-15 20-00-00.flv', 6 * 1024 * 1024); // 模拟 B 站每片 64 KB：一共 96 片
+    const core = makeCore(dir);
+    try {
+        await core.handle('import', { paths: [base] });
+        const key = core.viewKeys()[0];
+        markChecked(core, core.state.templates[key]);
+        core.login = { cookie_info: { cookies: [{ name: 'SESSDATA', value: 's' }, { name: 'bili_jct', value: 'csrf' }, { name: 'DedeUserID', value: '1' }] }, token_info: {} };
+        const events = [];
+        core.on('event', (e) => {
+            if (e.type === 'progress' && e.kind === 'upload') events.push({ ...e, at: Date.now() });
+        });
+        await core.handle('upload:start', { keys: [key] });
+        const end = Date.now() + 30000;
+        while (core.uploadActive || core.uploadQueue.length) {
+            if (Date.now() > end) throw new Error('上传超时');
+            await sleep(50);
+        }
+        assert.equal(core.state.templates[key].upload.state, 'done', core.state.templates[key].upload.error);
+        assert.equal(mock.state.puts, 96, '96 片都传了');
+        assert.ok(events.length >= 2, `至少报了开始和传完：${events.length}`);
+        // 不节流的话每传一片至少报一次（96 次以上）
+        assert.ok(events.length < mock.state.puts / 2, `96 片只应该报几次到十几次，实际报了 ${events.length} 次`);
+        // 除了“传完”的那一次，相邻两次至少隔 200 毫秒（机器慢时只会隔得更久）
+        for (let i = 1; i < events.length; i++) {
+            if (events[i].ratio === 1) continue;
+            assert.ok(events[i].at - events[i - 1].at >= 200, `第 ${i + 1} 次进度离上一次只隔了 ${events[i].at - events[i - 1].at} 毫秒`);
+        }
+        assert.ok(events[events.length - 1].ratio === 1, '最后一次是传满');
+        for (const e of events) assert.ok(e.videoId && e.key === key && e.ratio >= 0 && e.ratio <= 1);
+    } finally {
+        await cleanup(core, dir);
+        mock.server.close();
+        delete process.env.BILI_DAILY_API_BASE;
+    }
+});
+
 // ------------------------------------------------------------------ 移动 / 换档案
 
 test('移动：改到新日期时主播不变；移到另一个主播的模板后，就按那个主播投稿', async () => {

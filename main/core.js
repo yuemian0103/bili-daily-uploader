@@ -36,6 +36,8 @@ const DEFAULT_SETTINGS = {
 };
 
 const RATE_LIMIT_WAITS = [60, 180, 600];
+/** 上传进度多久告诉界面一次（毫秒）。界面每收到一次都要重绘整个视频列表，所以不用每 1 MB 都报。 */
+const UPLOAD_PROGRESS_INTERVAL_MS = 250;
 
 function uid() {
     return crypto.randomBytes(6).toString('hex');
@@ -1134,8 +1136,13 @@ class Core extends EventEmitter {
         const started = Date.now();
         let lastTick = { at: Date.now(), bytes: 0 };
         let speed = null;
+        let lastEmit = 0;
         const onProgress = ({ uploaded, total }) => {
+            // 每 250 毫秒最多告诉界面一次（传完时一定告诉）：上传每写出 1 MB 就会回调一次，
+            // 界面每收到一次都要把整个列表重绘一遍，视频多的时候会把界面拖卡。
             const now = Date.now();
+            if (uploaded < total && now - lastEmit < UPLOAD_PROGRESS_INTERVAL_MS) return;
+            lastEmit = now;
             if (now - lastTick.at > 800) {
                 speed = ((uploaded - lastTick.bytes) / Math.max(1, now - lastTick.at)) * 1000;
                 lastTick = { at: now, bytes: uploaded };

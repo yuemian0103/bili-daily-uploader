@@ -607,8 +607,11 @@
             },
 
             // ------------------------------------------------------------------ 模板（一个主播的一天）
-            isUploading(t) {
-                return !!(t && t.upload && ['running', 'queued'].includes(t.upload.state));
+            /** 正在排队或上传。只传模板：看这个模板；再传视频：只看这个视频是不是正在传的那一个。
+             *  模板里两种调用方式都有（按钮只传模板，视频行两个都传），所以这里只保留这一个定义。 */
+            isUploading(t, v) {
+                if (!t || !t.upload || !['running', 'queued'].includes(t.upload.state)) return false;
+                return !v || (t.upload.state === 'running' && t.upload.current === v.id);
             },
 
             // 模板所属主播的名字
@@ -806,10 +809,6 @@
             uploadProgress(v) {
                 const p = this.progress[v.id];
                 return p && p.kind === 'upload' ? p : null;
-            },
-
-            isUploading(t, v) {
-                return !!(t.upload && t.upload.state === 'running' && t.upload.current === v.id);
             },
 
             canLossless(v) {
@@ -1790,5 +1789,125 @@
             modals,
             errors,
         };
+    };
+
+    // 供自动化冒烟测试调用：不联网，把界面依次切到“排队中 / 上传中 / 投稿成功 / 上传失败”几种状态，
+    // 确认每一种都能正常渲染、没有报错、界面还在。v1.1.0 开发时按钮调用 isUploading 少传一个参数，
+    // 一点“上传”整个界面就白屏，而当时没有任何测试让界面真正渲染过“上传中”。
+    // 只在冒烟测试里调用；列表里没有模板时临时造一个只存在于界面里的，用完把界面恢复原样。
+    window.__biliUploadUiTest = async () => {
+        const errors = [];
+        const onWindowError = (e) => errors.push(String(e.message));
+        const origError = console.error;
+        console.error = (...a) => {
+            errors.push(String((a[0] && a[0].message) || a[0]).slice(0, 300));
+        };
+        window.addEventListener('error', onWindowError);
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const steps = {};
+        let restore = () => {};
+        try {
+            const end = Date.now() + 10000;
+            while (!vm.view && Date.now() < end) await wait(100);
+            if (!vm.view) return { ok: false, steps, errors: ['界面还没有加载到状态'] };
+            const saved = { view: vm.view, selectedKey: vm.selectedKey, progress: vm.progress };
+            restore = () => {
+                vm.view = saved.view;
+                vm.selectedKey = saved.selectedKey;
+                vm.progress = saved.progress;
+            };
+            const key = saved.view.keys[0] || '__upload_ui_test__';
+            let view = saved.view;
+            let tpl = view.templates[key];
+            if (!tpl) {
+                // 列表是空的：用主进程渲染出来的一份投稿信息，造一个只有界面知道的模板
+                const rendered = await api('render:preview', {});
+                const date = rendered.date || new Date().toLocaleDateString('sv-SE');
+                const profileId = view.currentProfileId || null;
+                const mk = (i) => ({
+                    id: `__ui_v${i}__`,
+                    name: `${date} 20-0${i}-00.flv`,
+                    path: `X:\\录像\\${date} 20-0${i}-00.flv`,
+                    size: 1048576 * (i + 1),
+                    date,
+                    profileId,
+                    checkState: 'done',
+                    check: { ok: true, level: 'ok', summary: '时间戳连续，可以上传', issues: [], stats: { durationMs: 60000, video: { width: 1280, height: 720, codec: 'h264' }, audio: { codec: 'aac' } } },
+                    fixing: null,
+                    fix: null,
+                    fixedPath: null,
+                    bvcIssue: null,
+                    history: null,
+                });
+                const a = mk(1);
+                const b = mk(2);
+                tpl = { key, date, profileId, videos: [a.id, b.id], upload: null, overrides: null, summary: { total: 2, pass: 2, warn: 0, fail: 0, unchecked: 0, fixing: 0, size: a.size + b.size }, rendered };
+                view = { ...view, keys: [key], templates: { [key]: tpl }, videos: { ...view.videos, [a.id]: a, [b.id]: b } };
+            }
+            // 整个界面都在 #app .app 里（顶栏 + 主体）；渲染一旦出错，Vue 会把它整个从页面上拿掉，只剩底色
+            const shown = () => {
+                const el = document.querySelector('#app .app');
+                return !!el && getComputedStyle(el).display !== 'none' && el.children.length >= 2 && el.querySelectorAll('button').length > 5;
+            };
+            const uploadButton = () => Array.from(document.querySelectorAll('button')).find((b) => b.innerText.trim() === '上传这一天');
+            const show = async (upload, progress) => {
+                const active = !!upload && ['queued', 'running'].includes(upload.state);
+                const apply = () => {
+                    vm.view = { ...view, templates: { ...view.templates, [key]: { ...tpl, upload } }, runtime: { ...(view.runtime || {}), uploadActive: active ? key : null } };
+                    vm.selectedKey = key;
+                    vm.progress = progress || {};
+                };
+                apply();
+                // 等界面把这种状态渲染出来：机器慢（比如杀毒软件正在扫描）时第一次渲染要好几秒，最多等 12 秒。
+                // 主进程在冒烟测试期间可能还会送来一次状态事件，把界面恢复成空列表；每次轮询都重新应用一遍测试状态。
+                const until = Date.now() + 12000;
+                while (Date.now() < until && !(document.querySelector('.upload-banner') && document.querySelector('.video-list .video') && shown())) {
+                    await wait(40);
+                    apply();
+                }
+                await wait(120);
+                apply();
+                await wait(120);
+                const banner = document.querySelector('.upload-banner');
+                const row = document.querySelector('.video-list .video-progress');
+                return {
+                    shown: shown(),
+                    banner: !!banner,
+                    bannerText: banner ? banner.innerText.replace(/\s+/g, ' ').trim() : '',
+                    rowText: row ? row.innerText.replace(/\s+/g, ' ').trim() : '',
+                    rowBars: document.querySelectorAll('.video-list .bar-upload').length,
+                    buttonDisabled: !!(uploadButton() && uploadButton().disabled),
+                };
+            };
+            const record = (upload) => ({ id: '__ui_test__', error: null, startedAt: Date.now(), finishedAt: null, results: [], bvc: [], current: null, onlyIds: null, ...upload });
+            const first = tpl.videos[0];
+
+            steps.queued = await show(record({ state: 'queued' }));
+            steps.running = await show(record({ state: 'running', current: first, active: true }), { [first]: { kind: 'upload', videoId: first, key, ratio: 0.42, uploaded: 42, total: 100, speed: 1234567 } });
+            steps.done = await show(record({ state: 'done', finishedAt: Date.now(), results: [{ videoId: first, bvid: 'BV1uiTestA', aid: 1, title: '测试' }, { videoId: tpl.videos[1], bvid: 'BV1uiTestB', aid: 2, title: '测试' }] }));
+            steps.failed = await show(record({ state: 'failed', error: '界面测试用的失败原因', finishedAt: Date.now() }));
+            restore();
+            await wait(150);
+            const ok =
+                errors.length === 0 &&
+                Object.values(steps).every((s) => s.shown && s.banner) &&
+                steps.queued.buttonDisabled &&
+                steps.running.buttonDisabled &&
+                /上传中/.test(steps.running.bannerText) &&
+                /42%/.test(steps.running.rowText) &&
+                steps.running.rowBars === 1 &&
+                /投稿成功/.test(steps.done.bannerText) &&
+                /BV1uiTestA/.test(steps.done.bannerText) &&
+                /界面测试用的失败原因/.test(steps.failed.bannerText) &&
+                shown();
+            return { ok, steps, errors };
+        } catch (e) {
+            errors.push(`测试本身出错：${e && e.message}`);
+            return { ok: false, steps, errors };
+        } finally {
+            restore();
+            console.error = origError;
+            window.removeEventListener('error', onWindowError);
+        }
     };
 })();
