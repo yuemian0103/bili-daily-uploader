@@ -1,4 +1,4 @@
-// 容器集成测试（在宿主机上运行）：需要 Docker 和已经构建好的镜像 bili-daily:1.0.0，共 43 项检查。
+// 容器集成测试（在宿主机上运行）：需要 Docker 和已经构建好的镜像 bili-daily:1.1.0，共 43 项检查。
 // 用法：node tests/container-itest.js <项目目录> [镜像名]
 // 它会：起一个模拟 B 站；用各种挂载 / 环境变量组合运行容器；通过网页接口走完整流程；最后清理容器、卷和临时文件。
 'use strict';
@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 
 const project = path.resolve(process.argv[2]);
-const IMAGE = process.argv[3] || 'bili-daily:1.0.0';
+const IMAGE = process.argv[3] || 'bili-daily:1.1.0';
 const { startMockBili } = require(path.join(project, 'tests', 'helpers', 'mockbili'));
 const flvtool = require(path.join(project, 'tests', 'helpers', 'flvtool'));
 const FFMPEG = path.join(project, 'bin', 'ffmpeg.exe');
@@ -173,15 +173,18 @@ async function main() {
         check('文件夹浏览：默认从 /recordings 这种常用挂载点开始', Array.isArray(roots.suggested) && roots.suggested[0] === '/recordings', JSON.stringify(roots.suggested));
 
         const imported = await data(await api(P1, 'import', { paths: ['/recordings/某某主播'] }, token));
-        check('导入 NAS 路径下的录像并自动按日期分组', imported.added === 3 && imported.dates[0] === '2025-11-30', JSON.stringify(imported));
+        check('导入 NAS 路径下的录像并自动按日期分组', imported.added === 3 && imported.days === 1 && imported.keys.length === 1, JSON.stringify(imported));
         let state = await waitIdle(P1, token);
+        // 模板 = 一个主播的一天（键 = 日期@主播档案）；这里的录像都属于同一个主播，按日期就能找到模板
+        const onDate = (view, date) => view.keys.map((k) => view.templates[k]).find((t) => t.date === date);
+        const key30 = state.keys[0];
         const byName = Object.fromEntries(Object.values(state.videos).map((v) => [v.name, v]));
         check('干净的 FLV 检测通过', byName['某某_2025-11-30 20-00-00.flv'].check.ok === true, byName['某某_2025-11-30 20-00-00.flv'].check.summary);
         check('有时间戳回退的 FLV 被拦截', byName['某某_2025-11-30 21-00-00.flv'].check.ok === false, byName['某某_2025-11-30 21-00-00.flv'].check.summary);
 
         // 上传被拦住时接口本身不报错（ok: true），原因记在这一天的上传状态里
-        await api(P1, 'upload:start', { dates: ['2025-11-30'] }, token);
-        const blockErr = ((await data(await api(P1, 'state:get', {}, token))).templates['2025-11-30'].upload || {}).error || '';
+        await api(P1, 'upload:start', { keys: [key30] }, token);
+        const blockErr = (onDate(await data(await api(P1, 'state:get', {}, token)), '2025-11-30').upload || {}).error || '';
         check('检测不通过时上传被拦住，并写明是哪个文件', /检测不通过/.test(blockErr) && /某某_2025-11-30 21-00-00\.flv/.test(blockErr), blockErr);
 
         await api(P1, 'fix:start', { id: byName['某某_2025-11-30 21-00-00.flv'].id, method: 'auto' }, token);
@@ -202,11 +205,11 @@ async function main() {
         check('重新压制成 MP4（libx264）后通过检测', !!(reencoded.fix && reencoded.fix.method === 'reencode' && reencoded.check.ok), reencoded.fixError || `${reencoded.fix && reencoded.fix.encoder} | ${reencoded.check.summary}`);
         check('修复后的文件出现在挂载的录像文件夹里', fs.existsSync(path.join(recDir, '某某_2025-11-30 21-00-00.修复.flv')) && fs.existsSync(path.join(recDir, '某某_2025-11-30 22-00-00.修复.mp4')));
 
-        await api(P1, 'upload:start', { dates: ['2025-11-30'] }, token);
+        await api(P1, 'upload:start', { keys: [key30] }, token);
         const uploaded = await until(
             async () => {
                 const v = await data(await api(P1, 'state:get', {}, token));
-                const t = v.templates['2025-11-30'];
+                const t = v.templates[key30];
                 return t.upload && ['done', 'failed'].includes(t.upload.state) && !v.runtime.uploadActive && !v.runtime.uploadQueue.length ? t : null;
             },
             180000,
@@ -224,13 +227,13 @@ async function main() {
         const after = await until(
             async () => {
                 const v = await data(await api(P1, 'state:get', {}, token));
-                const t = v.templates['2025-12-01'];
+                const t = onDate(v, '2025-12-01');
                 return !v.runtime.monitor.running && t && t.upload && ['done', 'failed'].includes(t.upload.state) && !v.runtime.uploadActive && !v.runtime.uploadQueue.length ? v : null;
             },
             180000,
             '监控结束并投稿'
         );
-        check('文件夹监控：新录像自动加入、检测并投稿', after.templates['2025-12-01'].upload.state === 'done' && mock.state.submits.length === 2, after.templates['2025-12-01'].upload.error || '');
+        check('文件夹监控：新录像自动加入、检测并投稿', onDate(after, '2025-12-01').upload.state === 'done' && mock.state.submits.length === 2, onDate(after, '2025-12-01').upload.error || '');
         check('“随软件启动自动监控”的设置已保存', after.monitorAutoStart === true);
         check('日志写到了数据目录（宿主机上可见）', fs.existsSync(path.join(dataDir, '日志.log')));
 
@@ -247,7 +250,8 @@ async function main() {
         await waitReady(P1);
         await sleep(2500);
         const again = await data(await api(P1, 'state:get', {}, token));
-        check('容器重启后录像列表和设置都还在', again.dates.length === 2 && Object.keys(again.videos).length === 4, JSON.stringify(again.dates));
+        const againDays = again.keys.map((k) => again.templates[k].date);
+        check('容器重启后录像列表和设置都还在', againDays.length === 2 && Object.keys(again.videos).length === 4, JSON.stringify(againDays));
         check('容器重启后已登录的浏览器不用重新登录（令牌仍有效）', true);
         check('勾选了自动开始后，重启会自动继续文件夹监控', again.runtime.monitor.running === true, JSON.stringify({ running: again.runtime.monitor.running, last: again.runtime.monitor.lastMessage }));
         await waitIdle(P1, token, 120000).catch(() => {});

@@ -62,7 +62,7 @@ test('网页服务（只监听本机、没有密码）：不用登录就能用',
     assert.ok(info.dataDir, '没有密码时直接带上数据目录');
     const r = await (await call('state:get')).json();
     assert.equal(r.ok, true);
-    assert.ok(Array.isArray(r.data.dates));
+    assert.ok(Array.isArray(r.data.keys));
     const page = await fetch(base + '/');
     assert.equal(page.status, 200);
     assert.match(await page.text(), /<div id="app"/);

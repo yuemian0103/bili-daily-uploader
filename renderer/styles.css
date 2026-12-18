@@ -495,13 +495,18 @@ select {
 }
 .sidebar-stats {
     display: flex;
+    flex-wrap: wrap; /* 多了“N 个模板”且数字位数多时允许折到第二行，不挤压 */
     justify-content: space-around;
     align-items: center;
-    gap: 4px;
+    gap: 0 10px;
     padding: 4px 8px 10px 12px;
     border-bottom: 1px solid var(--line-soft);
     color: var(--text-3);
     font-size: 12px;
+    white-space: nowrap;
+}
+.sidebar-stats .stats-clear {
+    margin-left: auto;
 }
 .sidebar-stats b {
     color: var(--text);
@@ -577,7 +582,8 @@ select {
     background: var(--primary);
 }
 .date-card-main {
-    grid-row: 1 / span 2;
+    /* 左边是日期，右边三行：主播名、视频数、状态点 */
+    grid-row: 1 / span 3;
 }
 .date-num {
     font-size: 20px;
@@ -588,6 +594,15 @@ select {
 .date-year {
     font-size: 11px;
     color: var(--text-3);
+    white-space: nowrap;
+}
+/* 这一天属于哪个主播（同一天有多个主播时靠它区分） */
+.date-streamer {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
 }
 .date-card-info {
@@ -725,6 +740,35 @@ select {
 }
 .center-weekday {
     color: var(--text-3);
+}
+/* 标题行里的主播名：一眼看出这一天是哪个主播的 */
+.center-streamer {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--primary);
+    background: var(--primary-soft);
+    padding: 2px 10px;
+    border-radius: 999px;
+    max-width: 360px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+/* 竖排的单选项（批量重命名的范围） */
+.check-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.check-list .check {
+    margin-right: 0;
+    /* 文字折成两行时，圆点跟着第一行走（默认居中会悬在两行中间） */
+    align-items: flex-start;
+    line-height: 20px;
+}
+.check-list .check input {
+    margin-top: 3px;
+    flex: none;
 }
 .center-sub {
     color: var(--text-3);

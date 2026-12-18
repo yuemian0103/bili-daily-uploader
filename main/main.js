@@ -268,7 +268,12 @@ async function runSmokeTest() {
         if (process.argv.includes('--smoke-demo')) {
             try {
                 require('./smoke-demo').injectDemoState(core);
-                await new Promise((r) => setTimeout(r, 300));
+                // 等界面把演示数据显示出来再截图（状态是防抖后推送的，机器慢的时候要等一会儿）
+                for (let i = 0; i < 40; i++) {
+                    await new Promise((r) => setTimeout(r, 100));
+                    const shown = await win.webContents.executeJavaScript('document.querySelectorAll(".date-card").length').catch(() => 0);
+                    if (shown) break;
+                }
             } catch (e) {
                 console.error(`SMOKE DEMO ERROR ${e && e.message ? e.message : String(e)}`);
             }
@@ -356,5 +361,10 @@ if (!gotLock) {
         });
     app.on('window-all-closed', () => {
         app.quit();
+    });
+    // 退出前收尾：停掉监控、中止进行中的检测 / 修复 / 上传并保存状态。
+    // 不做这一步的话，关软件时正在检测的视频下次打开会一直卡在“检测中”，正在上传的会卡在“上传中”。
+    app.on('before-quit', () => {
+        if (core) core.shutdown();
     });
 }

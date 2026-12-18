@@ -9,6 +9,9 @@ const { execFileSync } = require('child_process');
 
 const tools = require('../main/media/ffmpeg');
 const { Core } = require('../main/core');
+const { tplByDate, keyByDate } = require('./helpers/templates');
+// publicState() 的视图里按日期取模板（summary / rendered 只在视图里有）
+const T = (s, date) => s.templates[s.keys.find((k) => s.templates[k].date === date)];
 const flvtool = require('./helpers/flvtool');
 const { startMockBili } = require('./helpers/mockbili');
 
@@ -54,9 +57,9 @@ test('核心流程：分组 → 检测 → 拦截 → 修复 → 上传/提交 �
         const summary = await core.handle('import', { paths: [folder] });
         assert.equal(summary.added, 3);
         let state = core.publicState();
-        assert.deepEqual(state.dates, ['2025-11-30', '2025-11-29']);
-        assert.equal(state.templates['2025-11-30'].videos.length, 2);
-        assert.equal(state.videos[state.templates['2025-11-30'].videos[0]].name, '某某_2025-11-30 19-30-00.flv', '同一天按时间先后排序');
+        assert.deepEqual(state.keys.map((k) => state.templates[k].date), ['2025-11-30', '2025-11-29'], '日期新的在前');
+        assert.equal(tplByDate(core, '2025-11-30').videos.length, 2);
+        assert.equal(state.videos[tplByDate(core, '2025-11-30').videos[0]].name, '某某_2025-11-30 19-30-00.flv', '同一天按时间先后排序');
         assert.equal(Object.keys(state.profiles).length, 1, '自动建立一个主播档案');
 
         // ---- 自动检测完成 ----
@@ -65,15 +68,15 @@ test('核心流程：分组 → 检测 → 拦截 → 修复 → 上传/提交 �
             return !s.runtime.checkActive && !s.runtime.checkQueued && Object.values(s.videos).every((v) => v.checkState === 'done');
         }, 60000, '自动检测');
         state = core.publicState();
-        assert.equal(state.templates['2025-11-30'].summary.fail, 1);
-        assert.equal(state.templates['2025-11-30'].summary.pass, 1);
-        assert.equal(state.templates['2025-11-29'].summary.pass, 1);
-        const badId = state.templates['2025-11-30'].videos[1];
+        assert.equal(T(state, '2025-11-30').summary.fail, 1);
+        assert.equal(T(state, '2025-11-30').summary.pass, 1);
+        assert.equal(T(state, '2025-11-29').summary.pass, 1);
+        const badId = tplByDate(core, '2025-11-30').videos[1];
         assert.equal(state.videos[badId].check.ok, false);
-        assert.ok(state.templates['2025-11-30'].rendered.title.includes('2025-11-30'), state.templates['2025-11-30'].rendered.title);
+        assert.ok(T(state, '2025-11-30').rendered.title.includes('2025-11-30'), T(state, '2025-11-30').rendered.title);
 
         // ---- 模板渲染 ----
-        const rendered = state.templates['2025-11-30'].rendered;
+        const rendered = T(state, '2025-11-30').rendered;
         // 文件名「某某_2025-11-30...」带主播名前缀，档案名优先取文件名（不是文件夹「某某主播」）
         assert.equal(rendered.title, '【某某】2025-11-30 直播录像');
         assert.ok(rendered.desc.includes('2025年11月30日（星期日）'), rendered.desc);
@@ -82,10 +85,10 @@ test('核心流程：分组 → 检测 → 拦截 → 修复 → 上传/提交 �
 
         // ---- 有问题的视频会被拦截，不上传 ----
         core.login = { cookie_info: { cookies: [{ name: 'SESSDATA', value: 's' }, { name: 'bili_jct', value: 'csrf' }, { name: 'DedeUserID', value: '1' }] }, token_info: {} };
-        await core.handle('upload:start', { dates: ['2025-11-30'] });
-        await until(() => core.publicState().templates['2025-11-30'].upload, 5000, '拦截状态');
-        assert.equal(core.publicState().templates['2025-11-30'].upload.state, 'failed');
-        assert.match(core.publicState().templates['2025-11-30'].upload.error, /检测不通过/);
+        await core.handle('upload:start', { keys: [keyByDate(core, '2025-11-30')] });
+        await until(() => tplByDate(core, '2025-11-30').upload, 5000, '拦截状态');
+        assert.equal(tplByDate(core, '2025-11-30').upload.state, 'failed');
+        assert.match(tplByDate(core, '2025-11-30').upload.error, /检测不通过/);
         assert.equal(mock.state.submits.length, 0, '被拦截时不应提交');
 
         // ---- 无损修复后通过 ----
@@ -98,21 +101,21 @@ test('核心流程：分组 → 检测 → 拦截 → 修复 → 上传/提交 �
         assert.equal(fixed.check.ok, true, JSON.stringify(fixed.check.issues));
 
         // ---- 上传：单视频那天投稿成功；多 P 那天 B 站返回 21588，对应到第 2 个视频 ----
-        await core.handle('upload:start', { dates: ['2025-11-29', '2025-11-30'] });
+        await core.handle('upload:start', { keys: [keyByDate(core, '2025-11-29'), keyByDate(core, '2025-11-30')] });
         await until(
             () => {
                 const s = core.publicState();
-                return s.templates['2025-11-29'].upload && s.templates['2025-11-30'].upload && ['done', 'failed', 'cancelled'].includes(s.templates['2025-11-29'].upload.state) && ['done', 'failed', 'cancelled'].includes(s.templates['2025-11-30'].upload.state) && !s.runtime.uploadActive;
+                return tplByDate(core, '2025-11-29').upload && tplByDate(core, '2025-11-30').upload && ['done', 'failed', 'cancelled'].includes(tplByDate(core, '2025-11-29').upload.state) && ['done', 'failed', 'cancelled'].includes(tplByDate(core, '2025-11-30').upload.state) && !s.runtime.uploadActive;
             },
             60000,
             '上传完成'
         );
         state = core.publicState();
-        assert.equal(state.templates['2025-11-29'].upload.state, 'done');
-        assert.equal(state.templates['2025-11-29'].upload.bvid, 'BV1mock');
+        assert.equal(tplByDate(core, '2025-11-29').upload.state, 'done');
+        assert.equal(tplByDate(core, '2025-11-29').upload.bvid, 'BV1mock');
         assert.ok(Object.values(state.videos).some((v) => v.history && v.history.bvid === 'BV1mock'), '投稿成功后写入历史');
 
-        const job = state.templates['2025-11-30'].upload;
+        const job = tplByDate(core, '2025-11-30').upload;
         assert.equal(job.state, 'failed');
         assert.equal(job.bvc.length, 1);
         assert.equal(job.bvc[0].index, 1);

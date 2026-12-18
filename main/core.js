@@ -49,6 +49,34 @@ function naturalCompare(a, b) {
     return String(a).localeCompare(String(b), 'zh-Hans-CN-u-kn', { numeric: true, sensitivity: 'base' });
 }
 
+const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** 状态文件的格式版本：1 = 模板只按日期分组；2 = 一个主播一天一个模板。 */
+const STATE_VERSION = 2;
+
+/** 模板的键：一个主播的一天就是一个模板（“日期@主播档案 id”）。同一天有多个主播时各自一个模板、各自投稿。 */
+function tplKey(date, profileId) {
+    return `${date}@${profileId || ''}`;
+}
+
+/** 模板正在上传或排着队（这时不能改动它的视频和主播档案）。 */
+function isUploading(t) {
+    return !!(t && t.upload && ['running', 'queued'].includes(t.upload.state));
+}
+
+/** 视频所在文件夹的名字（导入时主播档案就是按它识别的）。 */
+function folderNameOf(file) {
+    try {
+        return file ? path.basename(path.dirname(file)) : '';
+    } catch {
+        return '';
+    }
+}
+
+function todayYmd() {
+    return new Date().toLocaleDateString('sv-SE');
+}
+
 /** 文件名里不允许出现的字符换成下划线（前缀渲染后、拼进文件名前调用）。 */
 function sanitizeFileName(s) {
     return String(s).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim();
@@ -94,7 +122,7 @@ function defaultProfile(name) {
 }
 
 function defaultState() {
-    return { version: 1, settings: { ...DEFAULT_SETTINGS }, profiles: {}, profileOrder: [], currentProfileId: null, account: null, videos: {}, templates: {}, history: {} };
+    return { version: STATE_VERSION, settings: { ...DEFAULT_SETTINGS }, profiles: {}, profileOrder: [], currentProfileId: null, account: null, videos: {}, templates: {}, history: {} };
 }
 
 class Core extends EventEmitter {
@@ -110,13 +138,16 @@ class Core extends EventEmitter {
         this.dataDir = opts.dataDir;
         this.credentials = opts.credentials;
         this.qrToDataUrl = opts.qrToDataUrl;
+        this.logs = [];
         this.stateFile = path.join(opts.dataDir, 'state.json');
         this.state = this.loadState() || defaultState();
         this.state.settings = Object.assign({}, DEFAULT_SETTINGS, this.state.settings || {});
+        // 上次退出时被打断的检测 / 修复 / 上传先恢复成待处理，再把旧版本的数据升级成当前格式（升级会立刻保存一次）
+        this.resume = this.recoverInterrupted();
+        this.upgradeState();
         this.login = this.credentials.load();
         // 多账号仓库：{ accounts: { uid: { account, uid } }, activeUid }（内存缓存，凭证本体在 credentials 里）
         this.accountsMeta = this.loadAccountsMeta();
-        this.logs = [];
         this.checkQueue = [];
         this.checkAbort = null;
         this.checkActive = null;
@@ -162,7 +193,7 @@ class Core extends EventEmitter {
         this._stateTimer = setTimeout(() => {
             this._stateTimer = null;
             this.save();
-            // 推给界面的是 publicState（带 dates / runtime / summary），和 state:get 保持一致
+            // 推给界面的是 publicState（带 keys / runtime / summary），和 state:get 保持一致
             this.emit('event', { type: 'state', state: this.publicState() });
         }, 60);
     }
@@ -188,12 +219,138 @@ class Core extends EventEmitter {
         }
     }
 
-    /** 对外的状态：在原始状态上补充每个日期的统计与渲染好的投稿信息，界面直接使用。 */
+    /** 把旧版本的状态升级到当前格式（改完立刻保存，旧文件留一份备份）。 */
+    upgradeState() {
+        const s = this.state;
+        const from = Number.isFinite(s.version) ? s.version : 1;
+        if (from >= STATE_VERSION) return false;
+        if (from === 1) {
+            // 升级前先留一份旧数据，万一想退回旧版本还能用
+            const backup = `${this.stateFile}.v1.bak`;
+            try {
+                if (fs.existsSync(this.stateFile) && !fs.existsSync(backup)) fs.copyFileSync(this.stateFile, backup);
+            } catch {
+                /* 备份失败不影响升级 */
+            }
+            const split = this.migrateV1();
+            // 旧版界面保存监控设置时，会把“新视频归到哪个主播档案”默认成当时选中的档案，可旧版导入时并不使用它
+            // （一律按文件夹名 / 文件名识别主播）。这一项现在会真正生效，不复位的话监控加进来的录像会全部归到那一个主播。
+            const monitorReset = !!(s.monitorSettings && s.monitorSettings.profileId);
+            if (monitorReset) s.monitorSettings.profileId = null;
+            s.version = STATE_VERSION;
+            this.save();
+            this.log('info', `旧版本的数据已升级：现在一个主播一天一个模板${split ? `，并把 ${split} 个日期里不同主播的录像拆开了（按文件名里的主播名或所在文件夹名）` : ''}${monitorReset ? '；文件夹监控里的“新视频归到哪个主播档案”已改回“自动识别”（旧版本里这一项本来就不起作用）' : ''}。旧数据备份在 state.json.v1.bak`);
+            return true;
+        }
+        return false;
+    }
+
+    /** v1 → v2：v1 的模板只按日期分组，多个主播同一天的录像会并在同一个模板里、投稿时合成一个稿件。
+     * 这里按每个视频自己的主播把并在一起的录像拆开，规则和导入时一样：文件名里的主播名 → 所在文件夹名。
+     * 某一天的档案不是从它自己的任何一个视频得来的，说明是用户手动选的：这一天整体保留，不替用户改主意。 */
+    migrateV1() {
+        const s = this.state;
+        const profiles = s.profiles || {};
+        const order = (Array.isArray(s.profileOrder) && s.profileOrder.length ? s.profileOrder : Object.keys(profiles)).filter((id) => profiles[id]);
+        const byName = (name) => Object.values(profiles).find((p) => p && p.name === name) || null;
+        const out = {};
+        let split = 0;
+        for (const [oldKey, t] of Object.entries(s.templates || {})) {
+            if (!t) continue;
+            const date = YMD_RE.test(String(t.date || '')) ? t.date : YMD_RE.test(oldKey) ? oldKey : '';
+            if (!date) continue;
+            const ownId = t.profileId && profiles[t.profileId] ? t.profileId : order[0] || null;
+            const videos = (Array.isArray(t.videos) ? t.videos : []).map((id) => s.videos && s.videos[id]).filter(Boolean);
+            const picked = videos.map((v) => {
+                if (v.profileId && profiles[v.profileId]) return v.profileId;
+                const name = dateparse.guessStreamerFromFileName(v.name) || folderNameOf(v.path);
+                const p = name ? byName(name) : null;
+                return p ? p.id : ownId;
+            });
+            // 这一天的档案得是从它自己的录像得来的（文件名或所在文件夹对得上）才拆；都对不上说明是用户手动选的。
+            // 文件夹名不会因为后来批量重命名而变，所以它也要算作“对得上”。
+            const fromOwn = videos.some((v) => [dateparse.guessStreamerFromFileName(v.name), folderNameOf(v.path)].some((name) => name && byName(name) && byName(name).id === ownId));
+            const forced = !fromOwn;
+            const groups = new Map(); // 档案 → 这个档案的视频，保持原来的先后顺序
+            videos.forEach((v, i) => {
+                const pid = forced ? ownId : picked[i];
+                v.profileId = pid;
+                if (!groups.has(pid)) groups.set(pid, []);
+                groups.get(pid).push(v.id);
+            });
+            for (const [pid, ids] of groups) {
+                const key = tplKey(date, pid);
+                const dest = out[key] || { date, profileId: pid, overrides: null, videos: [], upload: null, createdAt: t.createdAt };
+                dest.videos.push(...ids);
+                // 单日修改的投稿信息和上传记录属于原本那个档案的那一部分
+                if (pid === ownId) {
+                    dest.overrides = t.overrides || null;
+                    dest.upload = t.upload || null;
+                }
+                out[key] = dest;
+            }
+            if (groups.size > 1) split++;
+        }
+        s.templates = out;
+        return split;
+    }
+
+    /** 上次退出（或被强制结束）时还没做完的检测 / 修复 / 上传。“进行中”的状态靠内存里的队列推进，
+     *  重启后没有东西会推进它们，不处理就会一直卡在“检测中 / 上传中”，也没法重新开始。
+     *  这里统一改回待处理，并记下被打断的检测和修复，启动后由 resumeInterrupted() 按设置接着做。
+     *  上传不自动续传：被中断的那一刻稿件可能已经提交成功，再传一遍会重复投稿，交给用户确认。 */
+    recoverInterrupted() {
+        const resume = { checks: [], fixes: [], uploads: 0 };
+        for (const v of Object.values(this.state.videos || {})) {
+            if (!v) continue;
+            if (v.checkState === 'checking') {
+                v.checkState = 'none';
+                resume.checks.push(v.id);
+            }
+            if (v.fixing) {
+                v.fixing = null;
+                v.autoFixTried = false;
+                resume.fixes.push(v.id);
+            }
+            if (v.upload) v.upload = null;
+        }
+        for (const t of Object.values(this.state.templates || {})) {
+            if (isUploading(t)) {
+                t.upload = { ...t.upload, state: 'failed', error: '软件上次退出时这一天的上传被中断了。请先到 B 站创作中心确认稿件有没有发出去，没有的话再重新上传', current: null, finishedAt: Date.now() };
+                resume.uploads++;
+            }
+        }
+        return resume;
+    }
+
+    /** 启动后接着做上次被打断的检测和修复（对应的开关打开时才自动继续；上传见 recoverInterrupted）。 */
+    resumeInterrupted() {
+        const r = this.resume;
+        this.resume = null;
+        if (!r) return;
+        const parts = [];
+        if (r.checks.length) parts.push(`${r.checks.length} 个视频没检测完`);
+        if (r.fixes.length) parts.push(`${r.fixes.length} 个视频没修复完`);
+        if (r.uploads) parts.push(`${r.uploads} 个模板没上传完`);
+        if (!parts.length) return;
+        this.log('warn', `上次退出时有${parts.join('、')}，已恢复为待处理`);
+        if (r.checks.length && this.autoEnabled('autoCheckOnAdd')) this.enqueueCheck({ ids: r.checks });
+        if (r.fixes.length && this.autoEnabled('autoFixOnAdd')) {
+            for (const id of r.fixes) {
+                const t = this.templateOf(this.state.videos[id]);
+                if (t) this.maybeAutoFlow(tplKey(t.date, t.profileId));
+            }
+        }
+    }
+
+    /** 对外的状态：在原始状态上补充每个模板的统计与渲染好的投稿信息，界面直接使用。
+     *  keys 是模板的排列顺序（日期新的在前，同一天按主播档案的先后），每个模板上带 key。 */
     publicState() {
         const view = structuredClone(this.state);
-        view.dates = this.viewDates();
-        for (const date of view.dates) {
-            const t = view.templates[date];
+        view.keys = this.viewKeys();
+        for (const key of view.keys) {
+            const t = view.templates[key];
+            t.key = key;
             let pass = 0;
             let warn = 0;
             let fail = 0;
@@ -214,14 +371,14 @@ class Core extends EventEmitter {
                 else pass++;
             }
             t.summary = { total: t.videos.length, pass, warn, fail, unchecked, fixing, size };
-            t.rendered = this.renderDate(date);
-            if (t.upload) t.upload.active = !!(this.uploadActive && this.uploadActive.date === date && t.upload.state === 'running');
+            t.rendered = this.renderDate(key);
+            if (t.upload) t.upload.active = !!(this.uploadActive && this.uploadActive.key === key && t.upload.state === 'running');
         }
         view.runtime = {
             checkActive: this.checkActive ? this.checkActive.id : null,
             checkQueued: this.checkQueue.length,
             uploadQueue: this.uploadQueue.slice(),
-            uploadActive: this.uploadActive ? this.uploadActive.date : null,
+            uploadActive: this.uploadActive ? this.uploadActive.key : null,
             hasLogin: !!this.login,
             accounts: Object.values(this.accountsMeta.accounts),
             activeUid: this.accountsMeta.activeUid,
@@ -322,17 +479,99 @@ class Core extends EventEmitter {
         return out;
     }
 
-    addToDate(video, date, profileId) {
-        const t = this.state.templates[date];
-        if (t) {
-            if (!t.videos.includes(video.id)) t.videos.push(video.id);
-        } else {
-            this.state.templates[date] = { date, profileId: profileId || this.state.currentProfileId, overrides: null, videos: [video.id], upload: null, createdAt: Date.now() };
-        }
+    // ------------------------------------------------------------ 模板（一个主播的一天） ------------------------------------------------------------
+    profileName(id) {
+        return (this.state.profiles[id] || {}).name || '';
     }
 
-    sortDay(date) {
-        const t = this.state.templates[date];
+    /** 视频所在的模板（视频记着自己的日期和主播档案，两者合起来就是模板的键）。 */
+    templateOf(v) {
+        return v ? this.state.templates[tplKey(v.date, v.profileId)] || null : null;
+    }
+
+    keyOfVideo(v) {
+        return tplKey(v.date, v.profileId);
+    }
+
+    /** 日志和提示里用的名字：“2023-11-15（邻家白兔Q）”，同一天有多个主播时也分得清。 */
+    dayLabel(x) {
+        const t = typeof x === 'string' ? this.state.templates[x] : x;
+        if (!t) return String(x);
+        const name = this.profileName(t.profileId);
+        return name ? `${t.date}（${name}）` : t.date;
+    }
+
+    /** 模板的排列顺序：日期新的在前；同一天有多个主播时按主播档案的先后。 */
+    viewKeys() {
+        const order = this.state.profileOrder || [];
+        const rank = (t) => {
+            const i = order.indexOf(t.profileId);
+            return i < 0 ? order.length : i;
+        };
+        return Object.keys(this.state.templates)
+            .filter((k) => this.state.templates[k])
+            .sort((a, b) => {
+                const ta = this.state.templates[a];
+                const tb = this.state.templates[b];
+                if (ta.date !== tb.date) return ta.date < tb.date ? 1 : -1;
+                const ra = rank(ta);
+                const rb = rank(tb);
+                if (ra !== rb) return ra - rb;
+                return naturalCompare(this.profileName(ta.profileId), this.profileName(tb.profileId));
+            });
+    }
+
+    /** 把视频放进“date 这天的 profileId 主播”的模板里（没有就新建）。 */
+    attachVideo(v, date, profileId) {
+        const key = tplKey(date, profileId || this.state.currentProfileId);
+        let t = this.state.templates[key];
+        if (!t) {
+            t = this.state.templates[key] = { date, profileId: profileId || this.state.currentProfileId || null, overrides: null, videos: [], upload: null, createdAt: Date.now() };
+        }
+        v.date = date;
+        v.profileId = t.profileId;
+        if (!t.videos.includes(v.id)) t.videos.push(v.id);
+        return t;
+    }
+
+    /** 把视频从它所在的模板里拿出来；模板空了（而且没在上传）就删掉。 */
+    detachVideo(v) {
+        const t = this.templateOf(v);
+        if (!t) return null;
+        t.videos = t.videos.filter((id) => id !== v.id);
+        if (!t.videos.length && !isUploading(t)) delete this.state.templates[tplKey(t.date, t.profileId)];
+        return t;
+    }
+
+    /** 把整个模板改到另一个主播档案下面（键跟着变）。目标主播这一天已经有模板时就并进去：
+     *  视频合在一起按时间重排，单日修改的投稿信息以目标那边的为准。 */
+    reassignTemplate(t, profileId) {
+        profileId = this.state.profiles[profileId] ? profileId : null;
+        if (t.profileId === profileId) return false;
+        if (isUploading(t)) throw new Error(`${this.dayLabel(t)} 正在上传，请先取消再更换主播档案`);
+        const dest = this.state.templates[tplKey(t.date, profileId)] || null;
+        if (dest && isUploading(dest)) throw new Error(`${this.dayLabel(dest)} 正在上传，请先取消再并进去`);
+        const oldKey = tplKey(t.date, t.profileId);
+        delete this.state.templates[oldKey];
+        if (dest) {
+            for (const id of t.videos) {
+                if (!dest.videos.includes(id)) dest.videos.push(id);
+            }
+            if (!dest.overrides && t.overrides) dest.overrides = t.overrides;
+            this.sortDay(tplKey(t.date, profileId));
+        } else {
+            t.profileId = profileId;
+            this.state.templates[tplKey(t.date, profileId)] = t;
+        }
+        for (const id of t.videos) {
+            const v = this.state.videos[id];
+            if (v) v.profileId = profileId;
+        }
+        return true;
+    }
+
+    sortDay(key) {
+        const t = this.state.templates[key];
         if (!t) return;
         t.videos.sort((a, b) => {
             const va = this.state.videos[a];
@@ -344,29 +583,33 @@ class Core extends EventEmitter {
         });
     }
 
-    /** 把一组文件加入状态：解析日期、归入对应日期模板。返回 { added: [id], dates, skipped }。
-     * 主播档案自动识别：录播软件通常按「主播名/录像文件」建目录。每个文件按其直接父文件夹名
-     * 去匹配已有档案（名字相同就复用，包括最初被文件夹命名的那个默认档案）；
-     * 匹配不到就自动新建一个同名档案——一次拖入多个主播的文件夹时各自归档，不用手动改。 */
+    /** 把一组文件加入状态：解析日期、识别主播、归入对应的模板（一个主播一天一个模板）。返回 { added: [id], keys, days, skipped }。
+     * 主播档案的识别：录播软件通常按「主播名/录像文件」建目录，也常把主播名写在文件名里日期的前面。
+     * 每个文件按「文件名里的主播名 → 直接父文件夹名」去匹配已有档案（名字相同就复用），匹配不到就自动
+     * 新建一个同名档案——一次拖入多个主播的文件夹时各自归档，同一天的录像也各自一个模板，不用手动改。
+     * 传入 profileId（文件夹监控里选了“新视频归到哪个主播档案”）时以它为准，不再按名字猜。 */
     addFiles(entries, options = {}) {
         const settings = this.state.settings;
-        const profileCache = new Map(); // 文件夹名 → 档案
-        const profileFor = (folderName) => {
-            if (!folderName) return options.profileId && this.state.profiles[options.profileId] ? this.state.profiles[options.profileId] : this.ensureProfile(options.hint);
-            if (profileCache.has(folderName)) return profileCache.get(folderName);
-            let p = Object.values(this.state.profiles).find((x) => x.name === folderName);
+        const fixed = options.profileId && this.state.profiles[options.profileId] ? this.state.profiles[options.profileId] : null;
+        const profileCache = new Map(); // 名字 → 档案
+        const profileFor = (name) => {
+            if (fixed) return fixed;
+            if (!name) return this.ensureProfile(options.hint);
+            if (profileCache.has(name)) return profileCache.get(name);
+            let p = Object.values(this.state.profiles).find((x) => x.name === name);
             if (!p) {
-                p = defaultProfile(folderName);
+                p = defaultProfile(name);
                 this.state.profiles[p.id] = p;
                 this.state.profileOrder.push(p.id);
                 if (!this.state.currentProfileId) this.state.currentProfileId = p.id;
             }
-            profileCache.set(folderName, p);
+            profileCache.set(name, p);
             return p;
         };
         const added = [];
         let skipped = 0;
         const dates = new Set();
+        const keys = new Set();
         for (const { file, parents } of entries) {
             let st;
             try {
@@ -391,7 +634,7 @@ class Core extends EventEmitter {
             const birthSameDay = birthTod && birthTod.date === resolved.date;
             const timeOfDay = dateparse.timeOfSeconds(resolved.time);
             const order = timeOfDay !== null ? timeOfDay : birthSameDay ? dateparse.timeOfSeconds(birthTod.time) : 90000;
-            const key = st.size + ':' + path.basename(file);
+            const historyKey = `${st.size}:${path.basename(file)}`;
             const video = {
                 id,
                 path: file,
@@ -411,7 +654,7 @@ class Core extends EventEmitter {
                 fixing: null,
                 upload: null,
                 bvcIssue: null,
-                history: this.state.history[key] || null,
+                history: this.state.history[historyKey] || null,
                 watched: !!options.watched,
             };
             this.state.videos[id] = video;
@@ -420,17 +663,19 @@ class Core extends EventEmitter {
             // 时回退到直接父文件夹名，保持原来按文件夹识别的行为。
             const folderName = parents && parents.length ? parents[0] : options.hint;
             const streamer = dateparse.guessStreamerFromFileName(path.basename(file));
-            this.addToDate(video, resolved.date, profileFor(streamer || folderName).id);
+            const t = this.attachVideo(video, resolved.date, profileFor(streamer || folderName).id);
             dates.add(resolved.date);
+            keys.add(tplKey(t.date, t.profileId));
             added.push(id);
         }
-        for (const d of dates) this.sortDay(d);
-        return { added, dates: [...dates].sort().reverse(), skipped };
+        const list = this.viewKeys().filter((k) => keys.has(k));
+        for (const k of list) this.sortDay(k);
+        return { added, keys: list, days: dates.size, skipped };
     }
 
     import_(params) {
         const { paths } = params;
-        if (!Array.isArray(paths) || !paths.length) return { added: 0, dates: [] };
+        if (!Array.isArray(paths) || !paths.length) return { added: 0, keys: [], days: 0, skipped: 0 };
         // 只拖入一个文件夹/文件时，用它的名字作为主播档案名
         let hint;
         if (paths.length === 1) {
@@ -445,9 +690,9 @@ class Core extends EventEmitter {
         const r = this.addFiles(found, { hint });
         this.emitState();
         if (this.autoEnabled('autoCheckOnAdd') && r.added.length) this.enqueueCheck({ ids: r.added });
-        this.log('info', '导入了 ' + r.added.length + ' 个视频，分成 ' + r.dates.length + ' 个日期' + (r.skipped ? '，' + r.skipped + ' 个已存在' : ''));
-        for (const d of r.dates) this.maybeAutoFlow(d);
-        return { added: r.added.length, dates: r.dates, skipped: r.skipped };
+        this.log('info', `导入了 ${r.added.length} 个视频，分成 ${r.days} 天、${r.keys.length} 个模板` + (r.keys.length > r.days ? '（同一天有多个主播）' : '') + (r.skipped ? `，${r.skipped} 个已存在` : ''));
+        for (const k of r.keys) this.maybeAutoFlow(k);
+        return { added: r.added.length, keys: r.keys, days: r.days, skipped: r.skipped };
     }
 
     // ------------------------------------------------------------ 全自动流程 ------------------------------------------------------------
@@ -462,9 +707,9 @@ class Core extends EventEmitter {
         return !(v.check.issues || []).some((i) => i.severity === 'error' && i.fixable === false);
     }
 
-    /** 这一天还有视频在检测/修复队列里时，不能提前上传。 */
-    dateAutomationBusy(date) {
-        const t = this.state.templates[date];
+    /** 这个模板里还有视频在检测/修复队列里时，不能提前上传。 */
+    templateBusy(key) {
+        const t = this.state.templates[key];
         if (!t) return true;
         const ids = new Set(t.videos);
         if (this.checkActive && ids.has(this.checkActive.id)) return true;
@@ -476,13 +721,13 @@ class Core extends EventEmitter {
         return false;
     }
 
-    /** 检测/修复完成后调用：该修的自动修，修好且整日就绪的自动上传。 */
-    maybeAutoFlow(date) {
+    /** 检测/修复完成后调用：该修的自动修，修好且整个模板就绪的自动上传。key 省略时检查所有模板。 */
+    maybeAutoFlow(key) {
         const s = this.state.settings || {};
         if (!s.autoAll && !s.autoFixOnAdd && !s.autoUploadOnDone) return;
-        const dates = date ? [date] : this.viewDates();
-        for (const d of dates) {
-            const t = this.state.templates[d];
+        const keys = key ? [key] : this.viewKeys();
+        for (const k of keys) {
+            const t = this.state.templates[k];
             if (!t || !t.videos.length) continue;
 
             if (this.autoEnabled('autoFixOnAdd')) {
@@ -512,27 +757,27 @@ class Core extends EventEmitter {
             }
 
             if (!this.autoEnabled('autoUploadOnDone')) continue;
-            if (this.dateAutomationBusy(d)) continue;
+            if (this.templateBusy(k)) continue;
             if (t.upload && ['running', 'queued', 'done'].includes(t.upload.state)) continue;
-            // 文件夹监控会按自己的批次投稿，避免两边重复提交同一天
+            // 文件夹监控会按自己的批次投稿，避免两边重复提交同一个模板
             const mt = this.monitor && this.monitor.status ? this.monitor.status() : null;
             if (mt && (mt.running || mt.waiting) && t.videos.some((id) => this.state.videos[id] && this.state.videos[id].watched)) continue;
-            const problem = this.validateForUpload(d, null);
+            const problem = this.validateForUpload(k, null);
             if (problem) continue;
             if (!this.login) {
                 this._autoNoLoginNoticed = this._autoNoLoginNoticed || new Set();
-                if (!this._autoNoLoginNoticed.has(d)) {
-                    this._autoNoLoginNoticed.add(d);
-                    this.log('warn', `${d}：已自动检测到可投稿，但还没有登录 B 站，暂不自动上传`);
+                if (!this._autoNoLoginNoticed.has(k)) {
+                    this._autoNoLoginNoticed.add(k);
+                    this.log('warn', `${this.dayLabel(t)}：已自动检测到可投稿，但还没有登录 B 站，暂不自动上传`);
                 }
                 continue;
             }
-            if (this._autoNoLoginNoticed) this._autoNoLoginNoticed.delete(d);
-            this.log('info', `全自动：${d} 检测/修复通过，正在自动上传`);
+            if (this._autoNoLoginNoticed) this._autoNoLoginNoticed.delete(k);
+            this.log('info', `全自动：${this.dayLabel(t)} 检测/修复通过，正在自动上传`);
             try {
-                this.startUpload({ dates: [d] });
+                this.startUpload({ keys: [k] });
             } catch (e) {
-                this.log('error', `全自动：${d} 自动上传失败：${e.message}`);
+                this.log('error', `全自动：${this.dayLabel(t)} 自动上传失败：${e.message}`);
             }
         }
     }
@@ -549,10 +794,12 @@ class Core extends EventEmitter {
         return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
     }
 
-    /** 计算某个日期模板的投稿信息（标题、简介、标签、分P 等）。 */
-    renderDate(date, profileOverride) {
-        const t = this.state.templates[date] || { date, profileId: this.state.currentProfileId, overrides: null, videos: [] };
+    /** 计算某个模板（一个主播的一天）的投稿信息（标题、简介、标签、分P 等）。
+     *  key 是模板的键；传一个没有对应模板的日期时，按“这一天的空模板”渲染（预览档案效果用）。 */
+    renderDate(key, profileOverride) {
+        const t = this.state.templates[key] || { date: YMD_RE.test(String(key)) ? key : todayYmd(), profileId: this.state.currentProfileId, overrides: null, videos: [] };
         const profile = profileOverride || this.getProfile(t.profileId) || this.ensureProfile();
+        const date = t.date;
         const o = t.overrides || {};
         const videos = t.videos.map((id) => this.state.videos[id]).filter(Boolean);
         const durations = videos.map((v) => this.videoDuration(v));
@@ -602,7 +849,7 @@ class Core extends EventEmitter {
             upCloseReply: o.upCloseReply !== undefined ? o.upCloseReply : profile.upCloseReply,
             upCloseDanmu: o.upCloseDanmu !== undefined ? o.upCloseDanmu : profile.upCloseDanmu,
             scheduleHours: o.scheduleHours !== undefined ? o.scheduleHours : profile.scheduleHours,
-            partTitles: videos.map((v) => (profile.partTitleTemplate ? r(profile.partTitleTemplate, { n: all.indexOf(v) + 1 }) : v.name.replace(/\.[^.]+$/, ''))),
+            partTitles: videos.map((v) => (profile.partTitleTemplate ? r(profile.partTitleTemplate, { n: videos.indexOf(v) + 1 }) : v.name.replace(/\.[^.]+$/, ''))),
             separateTitles: videos.map((v, i) => r(profile.separateTitleTemplate, { n: i + 1 })),
             overridden: Object.keys(o),
             unknownPlaceholders: [...unknown],
@@ -613,10 +860,10 @@ class Core extends EventEmitter {
     }
 
     // ------------------------------------------------------------ 检测 ------------------------------------------------------------
-    enqueueCheck({ ids, date, all } = {}) {
+    enqueueCheck({ ids, key, all } = {}) {
         let list = [];
         if (Array.isArray(ids)) list = ids;
-        else if (date) list = (this.state.templates[date] || { videos: [] }).videos.slice();
+        else if (key) list = (this.state.templates[key] || { videos: [] }).videos.slice();
         else if (all) list = Object.keys(this.state.videos);
         list = list.filter((id) => this.state.videos[id] && !this.state.videos[id].fixing);
         for (const id of list) if (!this.checkQueue.includes(id) && (!this.checkActive || this.checkActive.id !== id)) this.checkQueue.push(id);
@@ -666,7 +913,7 @@ class Core extends EventEmitter {
             }
             this.checkActive = null;
             this.emitState();
-            this.maybeAutoFlow(video.date);
+            this.maybeAutoFlow(this.keyOfVideo(video));
         }
     }
 
@@ -725,7 +972,7 @@ class Core extends EventEmitter {
             }
             this.fixJobs.delete(id);
             this.emitState();
-            this.maybeAutoFlow(video.date);
+            this.maybeAutoFlow(this.keyOfVideo(video));
         })();
         return { started: true };
     }
@@ -763,6 +1010,13 @@ class Core extends EventEmitter {
                 /* ignore */
             }
         }
+        // 中止是异步才生效的，而进程可能紧接着就退出：这里先把“进行中”的状态改回待处理再保存，
+        // 否则下次启动时会一直卡在“检测中 / 上传中”（recoverInterrupted 也做同样的处理，这里是双保险）
+        try {
+            this.recoverInterrupted();
+        } catch {
+            /* ignore */
+        }
         if (this._stateTimer) {
             clearTimeout(this._stateTimer);
             this._stateTimer = null;
@@ -783,8 +1037,8 @@ class Core extends EventEmitter {
     }
 
     // ------------------------------------------------------------ 上传 ------------------------------------------------------------
-    validateForUpload(date, onlyIds) {
-        const t = this.state.templates[date];
+    validateForUpload(key, onlyIds) {
+        const t = this.state.templates[key];
         if (!t) return '模板不存在';
         const ids = onlyIds ? t.videos.filter((id) => onlyIds.includes(id)) : t.videos;
         const pending = ids.filter((id) => {
@@ -800,39 +1054,40 @@ class Core extends EventEmitter {
         return null;
     }
 
-    /** 把一个日期加入上传队列。onlyIds 指定只传其中几个视频，mode 强制投稿方式（文件夹监控用）。 */
+    /** 把一个模板（一个主播的一天）加入上传队列。onlyIds 指定只传其中几个视频，mode 强制投稿方式（文件夹监控用）。 */
     enqueueUpload(job) {
-        const t = this.state.templates[job.date];
+        const t = this.state.templates[job.key];
         if (!t || !Array.isArray(job.onlyIds) || !job.onlyIds.length) return false;
         job.id = uid();
         job.state = 'queued';
         job.startedAt = Date.now();
         this.uploadQueue.push(job);
-        // 同一日期已有任务在上传时，界面上继续显示正在传的那个
-        if (!(this.uploadActive && this.uploadActive.date === job.date)) {
+        // 同一个模板已有任务在上传时，界面上继续显示正在传的那个
+        if (!(this.uploadActive && this.uploadActive.key === job.key)) {
             t.upload = { id: job.id, state: 'queued', error: null, startedAt: Date.now(), finishedAt: null, results: [], bvc: [], current: null, onlyIds: job.onlyIds };
         }
         this.runUpload();
         return true;
     }
 
+    /** keys 是要上传的模板（一个主播一天），每个模板投稿成一个（或一组）稿件。 */
     startUpload(params) {
-        const dates = (params.dates || []).filter((d) => this.state.templates[d]);
+        const keys = (params.keys || []).filter((k) => this.state.templates[k]);
         if (!this.login) throw new Error('请先登录 B 站');
         const accepted = [];
-        for (const date of dates) {
-            const existing = this.state.templates[date].upload;
-            if (existing && ['running', 'queued'].includes(existing.state)) continue;
-            const problem = this.validateForUpload(date, null);
+        for (const key of keys) {
+            const t = this.state.templates[key];
+            if (isUploading(t)) continue;
+            const problem = this.validateForUpload(key, null);
             if (problem) {
-                this.state.templates[date].upload = { state: 'failed', error: problem, startedAt: Date.now(), finishedAt: Date.now(), results: [], bvc: [] };
-                this.log('warn', date + '：' + problem + '，未加入上传队列');
+                t.upload = { state: 'failed', error: problem, startedAt: Date.now(), finishedAt: Date.now(), results: [], bvc: [] };
+                this.log('warn', `${this.dayLabel(t)}：${problem}，未加入上传队列`);
                 continue;
             }
-            const job = { id: uid(), date, onlyIds: null, mode: null, state: 'queued', startedAt: Date.now() };
+            const job = { id: uid(), key, onlyIds: null, mode: null, state: 'queued', startedAt: Date.now() };
             this.uploadQueue.push(job);
-            this.state.templates[date].upload = { id: job.id, state: 'queued', error: null, startedAt: Date.now(), finishedAt: null, results: [], bvc: [], current: null, onlyIds: null };
-            accepted.push(date);
+            t.upload = { id: job.id, state: 'queued', error: null, startedAt: Date.now(), finishedAt: null, results: [], bvc: [], current: null, onlyIds: null };
+            accepted.push(key);
         }
         this.emitState();
         if (accepted.length) this.runUpload();
@@ -844,14 +1099,14 @@ class Core extends EventEmitter {
         for (;;) {
             const job = this.uploadQueue.shift();
             if (!job) return;
-            const t = this.state.templates[job.date];
+            const t = this.state.templates[job.key];
             if (!t || job.state !== 'queued') continue;
-            this.uploadActive = { date: job.date, abort: new AbortController(), onlyIds: job.onlyIds, mode: job.mode };
+            this.uploadActive = { key: job.key, abort: new AbortController(), onlyIds: job.onlyIds, mode: job.mode };
             const record = { id: job.id, state: 'running', error: null, startedAt: Date.now(), finishedAt: null, results: [], bvc: [], current: null, onlyIds: job.onlyIds || null };
             t.upload = record;
             this.emitState();
             try {
-                await this.uploadDate(job.date, this.uploadActive.abort.signal, job);
+                await this.uploadDate(job.key, this.uploadActive.abort.signal, job);
             } catch (e) {
                 if (pipeline.isAborted(e)) {
                     record.state = 'cancelled';
@@ -859,7 +1114,7 @@ class Core extends EventEmitter {
                 } else {
                     record.state = 'failed';
                     record.error = e.message;
-                    this.log('error', job.date + ' 上传失败：' + e.message);
+                    this.log('error', `${this.dayLabel(t)}上传失败：${e.message}`);
                 }
                 record.finishedAt = Date.now();
             } finally {
@@ -874,7 +1129,7 @@ class Core extends EventEmitter {
         }
     }
 
-    async uploadOneVideo(video, signal, date) {
+    async uploadOneVideo(video, signal, key) {
         const filePath = video.fixedPath || video.path;
         const started = Date.now();
         let lastTick = { at: Date.now(), bytes: 0 };
@@ -885,7 +1140,7 @@ class Core extends EventEmitter {
                 speed = ((uploaded - lastTick.bytes) / Math.max(1, now - lastTick.at)) * 1000;
                 lastTick = { at: now, bytes: uploaded };
             }
-            this.emitProgress({ kind: 'upload', videoId: video.id, date, ratio: total ? uploaded / total : 0, uploaded, total, speed });
+            this.emitProgress({ kind: 'upload', videoId: video.id, key, ratio: total ? uploaded / total : 0, uploaded, total, speed });
         };
         let lastErr;
         for (let attempt = 0; attempt < RATE_LIMIT_WAITS.length + 1; attempt++) {
@@ -908,7 +1163,7 @@ class Core extends EventEmitter {
                 if (e instanceof uploadLib.RateLimitError && attempt < RATE_LIMIT_WAITS.length) {
                     const wait = RATE_LIMIT_WAITS[attempt];
                     this.log('warn', `B 站提示上传过快，${Math.round(wait / 60)} 分钟后自动重试`);
-                    this.emitProgress({ kind: 'upload-wait', date, videoId: video.id, seconds: wait, attempt });
+                    this.emitProgress({ kind: 'upload-wait', key, videoId: video.id, seconds: wait, attempt });
                     await sleep(wait * 1000, signal);
                     continue;
                 }
@@ -922,9 +1177,12 @@ class Core extends EventEmitter {
         throw lastErr || new Error('上传失败');
     }
 
-    async uploadDate(date, signal, jobInfo = {}) {
-        const t = this.state.templates[date];
-        const info = this.renderDate(date);
+    /** 上传一个模板（一个主播的一天）：多 P 时合成一个稿件，单独投稿时每个视频一个稿件。 */
+    async uploadDate(key, signal, jobInfo = {}) {
+        const t = this.state.templates[key];
+        const date = t.date;
+        const info = this.renderDate(key);
+        const label = this.dayLabel(t);
         const all = t.videos.map((id) => this.state.videos[id]).filter(Boolean);
         // 文件夹监控可能只投其中几个视频
         const scope = jobInfo.onlyIds ? all.filter((v) => jobInfo.onlyIds.includes(v.id)) : all;
@@ -955,7 +1213,7 @@ class Core extends EventEmitter {
                 const v = candidates[i];
                 job.current = v.id;
                 this.emitState();
-                const r = await this.uploadOneVideo(v, signal, date);
+                const r = await this.uploadOneVideo(v, signal, key);
                 parts.push({ video: v, filename: r.filename, title: info.partTitles[all.indexOf(v)] || '' });
             }
             job.current = null;
@@ -976,13 +1234,13 @@ class Core extends EventEmitter {
             job.state = 'done';
             job.results = parts.map((p) => ({ videoId: p.video.id, bvid: res.bvid, aid: res.aid, title: info.title }));
             for (const p of parts) this.recordHistory(p.video, { bvid: res.bvid, aid: res.aid, title: info.title, date });
-            this.log('info', `${date} 投稿成功：${res.bvid}`);
+            this.log('info', `${label}投稿成功：${res.bvid}`);
         } else {
             for (let i = 0; i < candidates.length; i++) {
                 const v = candidates[i];
                 job.current = v.id;
                 this.emitState();
-                const r = await this.uploadOneVideo(v, signal, date);
+                const r = await this.uploadOneVideo(v, signal, key);
                 const title = info.separateTitles[all.indexOf(v)] || info.title;
                 const res = await submitLib.submit({ login: this.login, proxy: this.state.settings.proxy || null, studio: submitLib.buildStudio({ ...common, title, desc: info.desc, tag: info.tag, videos: [{ filename: r.filename }] }) });
                 if (!res.ok) {
@@ -1012,11 +1270,11 @@ class Core extends EventEmitter {
     }
 
     cancelUpload(params) {
-        const { date } = params;
-        const idx = this.uploadQueue.map((j) => j.date).indexOf(date);
+        const { key } = params;
+        const idx = this.uploadQueue.map((j) => j.key).indexOf(key);
         if (idx >= 0) {
             const [job] = this.uploadQueue.splice(idx, 1);
-            const t = this.state.templates[date];
+            const t = this.state.templates[key];
             if (t && t.upload && t.upload.id === job.id) {
                 t.upload.state = 'cancelled';
                 t.upload.error = '已取消';
@@ -1025,7 +1283,7 @@ class Core extends EventEmitter {
             this.emitState();
             return { ok: true };
         }
-        if (this.uploadActive && this.uploadActive.date === date) {
+        if (this.uploadActive && this.uploadActive.key === key) {
             this.uploadActive.abort.abort();
             return { ok: true };
         }
@@ -1033,7 +1291,7 @@ class Core extends EventEmitter {
     }
 
     clearUploadState(params) {
-        const t = this.state.templates[params.date];
+        const t = this.state.templates[params.key];
         if (t) {
             t.upload = null;
             t.videos.forEach((id) => {
@@ -1179,6 +1437,8 @@ class Core extends EventEmitter {
     }
 
     async initAccount() {
+        // 上次退出时被打断的检测 / 修复：登录状态确认之前就可以接着做（全自动开着时才会自动继续）
+        this.resumeInterrupted();
         if (!this.login) return;
         try {
             if (await auth.needsRefresh(this.login, { proxy: this.state.settings.proxy })) {
@@ -1328,9 +1588,11 @@ Core.prototype.methods = {
         delete this.state.profiles[p.id];
         this.state.profileOrder = this.state.profileOrder.filter((x) => x !== p.id);
         if (this.state.currentProfileId === p.id) this.state.currentProfileId = this.state.profileOrder[0] || null;
+        // 用了这个档案的模板整体改到第一个档案下面（同一天已经有那个档案的模板时就并过去）
         const fallback = this.state.profileOrder[0] || null;
-        for (const date of Object.keys(this.state.templates)) {
-            if (this.state.templates[date].profileId === p.id) this.state.templates[date].profileId = fallback;
+        for (const key of this.viewKeys()) {
+            const t = this.state.templates[key];
+            if (t.profileId === p.id) this.reassignTemplate(t, fallback);
         }
         this.emitState();
         return { ok: true };
@@ -1340,9 +1602,9 @@ Core.prototype.methods = {
         this.emitState();
         return { ok: true };
     },
-    /** 按视频文件名重新识别各日期的主播档案（修复旧数据里档案名是文件夹名的情况）。
-     * 每个日期取该日期下出现最多的文件名主播名，建/复用同名档案并重新绑定。
-     * 文件名里识别不出主播名（日期打头等）的日期保持原样。 */
+    /** 按视频文件名重新识别主播档案（修复旧数据里档案名是文件夹名的情况）。
+     * 逐个视频看文件名里（日期前面）的主播名：识别得出的，建/复用同名档案并归过去；识别不出的留在原来的档案下。
+     * 同一个模板里因此出现多个主播时会拆成各自的模板（“日期@档案”），同一天互不混在一起。 */
     'profiles:reidentify': function () {
         const cache = new Map();
         const profileFor = (name) => {
@@ -1359,32 +1621,38 @@ Core.prototype.methods = {
         };
         let changed = 0;
         const details = [];
-        const abandoned = new Set(); // 被改绑前指向的旧档案，识别完若没任何日期再用就清掉
-        for (const [date, t] of Object.entries(this.state.templates)) {
-            const counts = new Map();
+        const abandoned = new Set(); // 被改绑前指向的旧档案，识别完若没任何模板再用就清掉
+        for (const key of this.viewKeys()) {
+            const t = this.state.templates[key];
+            if (isUploading(t)) continue; // 正在上传的模板不动
+            // 档案 → 归到它下面的视频，保持原来的先后顺序
+            const groups = new Map();
             for (const id of t.videos) {
                 const v = this.state.videos[id];
                 if (!v) continue;
                 const name = dateparse.guessStreamerFromFileName(v.name);
-                if (name) counts.set(name, (counts.get(name) || 0) + 1);
+                const pid = name ? profileFor(name).id : t.profileId;
+                if (!groups.has(pid)) groups.set(pid, []);
+                groups.get(pid).push(id);
             }
-            if (!counts.size) continue; // 这天识别不出主播名，保持原样
-            let best = null;
-            let bestN = -1;
-            for (const [name, n] of counts) {
-                if (n > bestN) { best = name; bestN = n; }
+            // 需要挪走的视频：识别出的档案和这个模板现在的档案不一样的
+            const moves = [...groups.entries()].filter(([pid]) => pid !== t.profileId);
+            if (!moves.length) continue; // 没识别出主播名，或者本来就都在识别出的档案下
+            for (const [pid, ids] of moves) {
+                for (const id of ids) {
+                    const v = this.state.videos[id];
+                    this.detachVideo(v);
+                    this.attachVideo(v, t.date, pid);
+                }
+                // 并进去的模板按时间重排
+                this.sortDay(tplKey(t.date, pid));
             }
-            const profile = profileFor(best);
-            const before = t.profileId;
-            t.profileId = profile.id;
-            if (before !== profile.id) {
-                changed++;
-                details.push({ date, name: best });
-                if (before) abandoned.add(before);
-            }
+            changed++;
+            details.push({ key, date: t.date, name: moves.map(([pid]) => this.profileName(pid)).join('、') });
+            abandoned.add(t.profileId);
         }
         // 清理被腾空的旧档案（如「视频下载」这种文件夹名档案）。
-        // 只清理确实因本次改绑而不再被任何日期引用的档案，不会动用户手动建的空档案。
+        // 只清理确实因本次改绑而不再被任何模板引用的档案，不会动用户手动建的空档案。
         let removed = 0;
         if (abandoned.size) {
             const stillUsed = new Set(Object.values(this.state.templates).map((t) => t.profileId));
@@ -1409,39 +1677,40 @@ Core.prototype.methods = {
             if (!v) continue;
             if (this.fixJobs.has(id)) this.fixJobs.get(id).abort.abort();
             this.checkQueue = this.checkQueue.filter((x) => x !== id);
-            const t = this.state.templates[v.date];
-            if (t) {
-                t.videos = t.videos.filter((x) => x !== id);
-                if (!t.videos.length && (!t.upload || ['failed', 'cancelled'].includes(t.upload.state))) delete this.state.templates[v.date];
-            }
+            this.detachVideo(v);
             delete this.state.videos[id];
             removed++;
         }
         this.emitState();
         return { removed };
     },
+    /** 把视频移到别的模板：key 指定一个已有的模板（日期和主播都跟着它）；或者只给 date（新日期，主播不变）。 */
     'videos:move': function (p) {
-        const date = p.date;
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) throw new Error('日期格式应为 YYYY-MM-DD');
+        const ids = (p.ids || []).filter((id) => this.state.videos[id]);
+        const target = p.key ? this.state.templates[p.key] : null;
+        if (p.key && !target) throw new Error('要移过去的那个模板已经不存在了，请刷新后重试');
+        const date = target ? target.date : p.date;
+        if (!YMD_RE.test(String(date || ''))) throw new Error('日期格式应为 YYYY-MM-DD');
+        const touched = new Set();
         let moved = 0;
-        for (const id of p.ids || []) {
+        for (const id of ids) {
             const v = this.state.videos[id];
-            if (!v || v.date === date) continue;
-            const old = this.state.templates[v.date];
-            if (old) {
-                old.videos = old.videos.filter((x) => x !== id);
-                if (!old.videos.length && (!old.upload || ['failed', 'cancelled'].includes(old.upload.state))) delete this.state.templates[v.date];
-            }
-            v.date = date;
-            this.addToDate(v, date, this.state.currentProfileId);
+            const from = this.templateOf(v);
+            // 已经在目标里了：什么都不做（哪怕它正在上传）
+            if (target ? from === target : v.date === date) continue;
+            if (isUploading(from)) throw new Error(`${this.dayLabel(from)} 正在上传，请先取消再移动`);
+            if (target && isUploading(target)) throw new Error(`${this.dayLabel(target)} 正在上传，请先取消再移进去`);
+            this.detachVideo(v);
+            const dest = this.attachVideo(v, date, target ? target.profileId : v.profileId);
+            touched.add(tplKey(dest.date, dest.profileId));
             moved++;
         }
-        this.sortDay(date);
+        for (const k of touched) this.sortDay(k);
         this.emitState();
         return { moved };
     },
     'videos:reorder': function (p) {
-        const t = this.state.templates[p.date];
+        const t = this.state.templates[p.key];
         if (!t || !Array.isArray(p.ids)) return { ok: false };
         t.videos = p.ids.filter((id) => this.state.videos[id]);
         t.videos.forEach((id, i) => {
@@ -1474,7 +1743,7 @@ Core.prototype.methods = {
                 errors.push(`「${v.name}」正在修复，等修复完再重命名`);
                 continue;
             }
-            const t = this.state.templates[v.date];
+            const t = this.templateOf(v);
             const profile = this.getProfile(t ? t.profileId : undefined) || this.ensureProfile();
             const tplVars = {
                 streamer: profile.name,
@@ -1554,50 +1823,51 @@ Core.prototype.methods = {
                 errors.push(`「${v.name}」重命名失败：${e.message}`);
             }
         }
-        // 文件名变化不影响日期分组：日期来自文件名里的日期字段，前缀里没有日期的话原样保留；
+        // 文件名变化不影响分组：日期来自文件名里的日期字段，前缀里没有日期的话原样保留；
         // 前缀带 {date} 时也和原文件名日期一致，无需重新分组。但排序键里的文件顺序可能变化，重新排一遍。
-        const dates = new Set();
+        const touched = new Set();
         for (const r of results) {
             const v = this.state.videos[r.id];
-            if (v) dates.add(v.date);
+            const t = v && this.templateOf(v);
+            if (t) touched.add(tplKey(t.date, t.profileId));
         }
-        for (const d of dates) this.sortDay(d);
+        for (const k of touched) this.sortDay(k);
         this.emitState();
         if (errors.length) this.log('warn', `批量重命名：${renamed} 个成功${errors.length ? `，${errors.length} 个失败：${errors[0]}` : ''}`);
         else this.log('info', `批量重命名：${replaceOld ? `把旧前缀「${oldTpl}」换成` : '给'} ${renamed} 个视频的文件名${replaceOld ? '' : `加了前缀「${tpl}」`}`);
         return { ok: errors.length === 0, renamed, results, errors };
     },
     'template:remove': function (p) {
-        const t = this.state.templates[p.date];
+        const t = this.state.templates[p.key];
         if (!t) return { ok: false };
-        if (t.upload && (t.upload.state === 'running' || t.upload.state === 'queued')) throw new Error('这个日期正在上传，请先取消');
+        if (isUploading(t)) throw new Error(`${this.dayLabel(t)} 正在上传，请先取消`);
         for (const id of t.videos) delete this.state.videos[id];
-        delete this.state.templates[p.date];
+        delete this.state.templates[p.key];
         this.emitState();
         return { ok: true };
     },
-    // 一键清空：把所有日期从列表里移除（不动硬盘上的文件）。正在上传/排队的日期保留，返回跳过的日期。
+    // 一键清空：把所有模板从列表里移除（不动硬盘上的文件）。正在上传/排队的模板保留，返回跳过的模板。
     'templates:removeAll': function () {
         const skipped = [];
-        let removedDates = 0;
+        let removed = 0;
         let removedVideos = 0;
-        for (const date of Object.keys(this.state.templates)) {
-            const t = this.state.templates[date];
-            if (t.upload && (t.upload.state === 'running' || t.upload.state === 'queued')) {
-                skipped.push(date);
+        for (const key of Object.keys(this.state.templates)) {
+            const t = this.state.templates[key];
+            if (isUploading(t)) {
+                skipped.push(this.dayLabel(t));
                 continue;
             }
             removedVideos += t.videos.length;
             for (const id of t.videos) delete this.state.videos[id];
-            delete this.state.templates[date];
-            removedDates++;
+            delete this.state.templates[key];
+            removed++;
         }
         this.emitState();
-        this.log('info', `已清空列表：移除 ${removedDates} 个日期、${removedVideos} 个视频${skipped.length ? `（${skipped.join('、')} 正在上传，已保留）` : ''}`);
-        return { ok: true, removedDates, removedVideos, skipped };
+        this.log('info', `已清空列表：移除 ${removed} 个模板、${removedVideos} 个视频${skipped.length ? `（${skipped.join('、')} 正在上传，已保留）` : ''}`);
+        return { ok: true, removed, removedVideos, skipped };
     },
     'template:update': function (p) {
-        const t = this.state.templates[p.date];
+        const t = this.state.templates[p.key];
         if (!t) return { ok: false };
         const allowed = new Set(['title', 'desc', 'tag', 'tid', 'copyright', 'source', 'cover', 'dynamic', 'mode', 'noReprint', 'isOnlySelf', 'upCloseReply', 'upCloseDanmu', 'scheduleHours']);
         t.overrides = t.overrides || {};
@@ -1611,18 +1881,19 @@ Core.prototype.methods = {
         return { ok: true };
     },
     'template:resetFields': function (p) {
-        const t = this.state.templates[p.date];
+        const t = this.state.templates[p.key];
         if (!t) return { ok: false };
         t.overrides = null;
         this.emitState();
         return { ok: true };
     },
+    /** 把这个模板（一个主播的一天）整个改到另一个主播档案下面。目标主播这一天已经有模板时就并过去。 */
     'template:setProfile': function (p) {
-        const t = this.state.templates[p.date];
+        const t = this.state.templates[p.key];
         if (!t || !this.state.profiles[p.profileId]) return { ok: false };
-        t.profileId = p.profileId;
+        this.reassignTemplate(t, p.profileId);
         this.emitState();
-        return { ok: true };
+        return { ok: true, key: tplKey(t.date, p.profileId) };
     },
     'check:start': function (p) {
         return this.enqueueCheck(p);
@@ -1717,15 +1988,11 @@ Core.prototype.methods = {
         this.emitState();
         return { ok: true };
     },
-    // 用尚未保存的档案草稿预览某个日期的投稿信息
+    // 用尚未保存的档案草稿预览某个模板的投稿信息（没有模板时预览今天）
     'render:preview': function (p) {
-        const date = p.date || this.viewDates()[0] || new Date().toLocaleDateString('sv-SE');
-        return this.renderDate(date, p.profile || null);
+        const key = p.key || this.viewKeys()[0] || todayYmd();
+        return this.renderDate(key, p.profile || null);
     },
 };
 
-Core.prototype.viewDates = function () {
-    return Object.keys(this.state.templates).sort().reverse();
-};
-
-module.exports = { Core, defaultState, defaultProfile, DEFAULT_SETTINGS, validateFields, formatSubmitError, hashId };
+module.exports = { Core, defaultState, defaultProfile, DEFAULT_SETTINGS, validateFields, formatSubmitError, hashId, tplKey, isUploading };

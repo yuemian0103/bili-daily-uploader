@@ -9,6 +9,7 @@ const { execFileSync } = require('child_process');
 
 const tools = require('../main/media/ffmpeg');
 const { Core } = require('../main/core');
+const { tplByDate, keyByDate } = require('./helpers/templates');
 const { normalizeConfig } = require('../main/monitor');
 const flvtool = require('./helpers/flvtool');
 const { startMockBili } = require('./helpers/mockbili');
@@ -131,7 +132,7 @@ async function runMonitorScenario(mode, label) {
 
         await until(
             () => {
-                const t = core.state.templates['2025-12-01'];
+                const t = tplByDate(core, '2025-12-01');
                 return !core.monitor.status().running && t && t.upload && ['done', 'failed'].includes(t.upload.state) && !core.uploadActive && core.uploadQueue.length === 0;
             },
             120000,
@@ -150,7 +151,7 @@ test('文件夹监控：等文件写完再加入 → 自动检测/修复 → 单
         assert.ok(!names.includes('某某_2025-11-28 20-00-00.flv'), '监控开始前就存在的旧文件不应被加入');
         assert.ok(!names.some((n) => n.includes('_temp')), '命中过滤规则的文件不应被加入');
         assert.equal(names.length, 2, names.join(','));
-        const t = core.state.templates['2025-12-01'];
+        const t = tplByDate(core, '2025-12-01');
         assert.ok(t, '新视频应按文件名日期归到 12-01 的模板');
         assert.equal(t.videos.length, 2);
         const fixed = t.videos.map((id) => core.state.videos[id]).find((v) => v.name.includes('21-00-00'));
@@ -223,7 +224,7 @@ test('文件夹监控：加入后文件又变大 → 等稳定后重新检测，
 
         // 录制恢复并写完
         fs.writeFileSync(target, bytes);
-        const t = core.state.templates['2025-12-03'];
+        const t = tplByDate(core, '2025-12-03');
         await until(
             () => !core.monitor.status().running && t && t.upload && ['done', 'failed'].includes(t.upload.state) && !core.uploadActive && core.uploadQueue.length === 0,
             120000,

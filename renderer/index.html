@@ -31,21 +31,22 @@
         <span class="brand-name">分日投稿助手</span>
         <span v-if="!isElectron" class="badge badge-muted brand-badge" title="通过浏览器使用：这里显示的是服务器（NAS）上的录像">网页版</span>
       </div>
-      <div class="topbar-center" v-if="view && dates.length">
+      <div class="topbar-center" v-if="view && templates.length">
         <span class="topbar-label">主播档案</span>
         <div class="select-wrap">
-          <select class="select" :value="currentProfile ? currentProfile.id : ''" @change="setDateProfile($event.target.value)">
+          <select class="select" :value="currentProfile ? currentProfile.id : ''" title="这一天属于哪个主播档案。换成别的档案，这一天（这个模板）会整个改到那个主播下面；那个主播同一天已经有录像时会并到一起" @change="setDateProfile($event.target.value)">
             <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
           </select>
         </div>
         <button v-if="currentProfile" class="btn btn-ghost btn-sm" @click="openProfile(currentProfile.id)" title="编辑主播档案的标题/简介/标签模板"><i-icon name="edit" :size="14"></i-icon>编辑档案</button>
-        <button class="btn btn-ghost btn-sm" @click="reidentifyProfiles" title="从视频文件名里的主播名重新识别各日期的档案（修复档案名是文件夹名的情况）"><i-icon name="scan" :size="14"></i-icon>按文件名识别主播</button>
+        <button class="btn btn-ghost btn-sm" @click="reidentifyProfiles" title="从视频文件名里的主播名重新识别：同一个模板里混着的不同主播会被拆成各自的模板（修复档案名是文件夹名的情况）"><i-icon name="scan" :size="14"></i-icon>按文件名识别主播</button>
         <button class="btn btn-ghost btn-sm" @click="newProfile" title="新建主播档案"><i-icon name="plus" :size="14"></i-icon>新建</button>
-        <button class="btn btn-ghost btn-sm" @click="openRename" title="给全部日期的视频文件名批量加主播名等前缀（在硬盘上重命名）"><i-icon name="edit" :size="14"></i-icon>批量重命名</button>
+        <button class="btn btn-ghost btn-sm" @click="openRename" title="给视频文件名批量加主播名等前缀（在硬盘上重命名）"><i-icon name="edit" :size="14"></i-icon>批量重命名</button>
       </div>
       <div class="topbar-right">
         <div v-if="account" class="account" :title="account.uname + '（点击管理账号）'" @click="openAccounts">
-          <img class="avatar" :src="account.face" referrerpolicy="no-referrer" alt="">
+          <img v-if="account.face" class="avatar" :src="account.face" referrerpolicy="no-referrer" alt="">
+          <i-icon v-else name="user" :size="14"></i-icon>
           <span class="account-name">{{ account.uname }}</span>
         </div>
         <button v-else class="btn btn-primary btn-sm" @click="openLogin"><i-icon name="user" :size="14"></i-icon>登录 B 站</button>
@@ -64,19 +65,21 @@
           </div>
           <button class="btn btn-block mt8" :class="monitor && (monitor.running || monitor.waiting) ? 'btn-secondary' : ''" @click="openMonitor"><i-icon name="folder" :size="15"></i-icon>文件夹监控<template v-if="monitor && (monitor.running || monitor.waiting)">（进行中）</template></button>
         </div>
-        <div class="sidebar-stats" v-if="dates.length">
+        <div class="sidebar-stats" v-if="templates.length">
           <span><b>{{ totalStats.days }}</b> 天</span>
+          <span v-if="totalStats.templates > totalStats.days" title="同一天有多个主播时，每个主播各一个模板"><b>{{ totalStats.templates }}</b> 个模板</span>
           <span><b>{{ totalStats.videos }}</b> 个视频</span>
           <span :class="{ danger: totalStats.problems }"><b>{{ totalStats.problems }}</b> 个不能上传</span>
-          <button class="stats-clear" title="从列表删除全部日期（不删硬盘文件；正在上传的会保留）" @click="removeAllDates"><i-icon name="trash" :size="13"></i-icon></button>
+          <button class="stats-clear" title="从列表删除全部模板（不删硬盘文件；正在上传的会保留）" @click="removeAllDates"><i-icon name="trash" :size="13"></i-icon></button>
         </div>
         <div class="sidebar-list">
-          <div v-for="t in dates" :key="t.date" class="date-card" :class="{ active: t.date === selectedDate }" @click="selectDate(t.date)">
+          <div v-for="t in templates" :key="t.key" class="date-card" :class="{ active: t.key === selectedKey }" @click="selectDate(t.key)">
             <div class="date-card-main">
               <div class="date-num">{{ t.date.slice(5) }}</div>
               <div class="date-year">{{ t.date.slice(0, 4) }} · {{ weekday(t.date) }}</div>
             </div>
             <div class="date-card-info">
+              <div class="date-streamer" :title="'主播档案：' + streamerOf(t)">{{ streamerOf(t) }}</div>
               <div class="date-card-count">{{ t.summary.total }} 个视频<template v-if="t.summary.size"> · {{ fmtSize(t.summary.size) }}</template></div>
               <div class="date-dots">
                 <span v-for="v in t.videos" :key="v" class="dot" :class="dotClass(view.videos[v])" :title="view.videos[v].name"></span>
@@ -89,19 +92,19 @@
               <span v-else-if="t.summary.unchecked" class="badge badge-muted">待检测 {{ t.summary.unchecked }}</span>
               <span v-else class="badge badge-ok">可上传</span>
             </div>
-            <button class="date-card-remove" title="从列表移除这一天（不删硬盘文件）" @click.stop="removeDateCard(t.date)"><i-icon name="trash" :size="13"></i-icon></button>
+            <button class="date-card-remove" title="从列表移除这一天里这个主播的录像（不删硬盘文件）" @click.stop="removeTemplate(t.key)"><i-icon name="trash" :size="13"></i-icon></button>
           </div>
         </div>
         <div class="sidebar-footer">
-          <button class="btn btn-block btn-secondary" :disabled="!readyDates.length" @click="uploadAll"><i-icon name="upload" :size="16"></i-icon>上传全部可上传的日期（{{ readyDates.length }}）</button>
+          <button class="btn btn-block btn-secondary" :disabled="!readyTemplates.length" @click="uploadAll"><i-icon name="upload" :size="16"></i-icon>上传全部可上传的（{{ readyTemplates.length }}）</button>
         </div>
       </aside>
 
       <main class="center">
-        <div v-if="!dates.length" class="empty">
+        <div v-if="!templates.length" class="empty">
           <div class="empty-icon"><i-icon name="film" :size="38"></i-icon></div>
           <h1>{{ isElectron ? '把主播的录像拖到这里' : '从服务器（NAS）上导入录像' }}</h1>
-          <p>支持 FLV、MP4、MKV、MOV、TS 等格式。导入后会按文件名里的日期自动分组，<b>一个日期一个模板</b>，并在上传前检测会不会被 B 站报“时间戳跳变”。</p>
+          <p>支持 FLV、MP4、MKV、MOV、TS 等格式。导入后会按<b>日期和主播</b>自动分组，<b>一个主播一天一个模板</b>，不同主播同一天的录像会分开，并在上传前检测会不会被 B 站报“时间戳跳变”。</p>
           <p class="empty-hint">能识别的文件名例如：<code>2025-11-30 19-30-00.flv</code>、<code>20251130_193000.mp4</code>、<code>2025年11月30日.mkv</code></p>
           <p v-if="!isElectron" class="empty-hint">网页版处理的是<b>服务器（NAS）上的录像</b>：点“选择文件夹”在服务器上挑选，或把录像所在的路径粘贴进来。</p>
           <div class="empty-actions">
@@ -114,32 +117,36 @@
         <template v-else-if="current">
           <div class="center-head">
             <div class="center-head-text">
-              <div class="center-date"><span class="center-date-num">{{ current.date }}</span><span class="center-weekday">{{ weekday(current.date) }}</span></div>
-              <div class="center-sub">{{ current.summary.total }} 个视频<template v-if="current.summary.size"> · {{ fmtSize(current.summary.size) }}</template><template v-if="currentProfile"> · 主播档案「{{ currentProfile.name }}」</template></div>
+              <div class="center-date">
+                <span class="center-date-num">{{ current.date }}</span>
+                <span class="center-weekday">{{ weekday(current.date) }}</span>
+                <span v-if="currentProfile" class="center-streamer" :title="'主播档案：' + currentProfile.name + '（同一天的其它主播是另外的模板）'">{{ currentProfile.name }}</span>
+              </div>
+              <div class="center-sub">{{ current.summary.total }} 个视频<template v-if="current.summary.size"> · {{ fmtSize(current.summary.size) }}</template></div>
             </div>
             <div class="center-actions">
               <button class="btn" @click="checkDate"><i-icon name="scan" :size="15"></i-icon>检测这一天</button>
               <button class="btn btn-warning" :disabled="!currentProblems.length" @click="fixAll"><i-icon name="zap" :size="15"></i-icon>一键修复（{{ currentProblems.length }}）</button>
-              <button class="btn btn-primary" @click="uploadDate(current.date)" :disabled="current.upload && ['running', 'queued'].includes(current.upload.state)"><i-icon name="upload" :size="15"></i-icon>上传这一天</button>
+              <button class="btn btn-primary" @click="uploadTemplate(current.key)" :disabled="isUploading(current)"><i-icon name="upload" :size="15"></i-icon>上传这一天</button>
             </div>
           </div>
 
           <div v-if="current.upload" class="upload-banner" :class="'upload-' + current.upload.state">
-            <template v-if="current.upload.state === 'queued'"><span class="spinner"></span><span>排队中，等前面的日期传完就会开始</span><a class="link" @click="cancelUpload(current.date)">取消</a></template>
+            <template v-if="current.upload.state === 'queued'"><span class="spinner"></span><span>排队中，等前面的传完就会开始</span><a class="link" @click="cancelUpload(current.key)">取消</a></template>
             <template v-else-if="current.upload.state === 'running'">
               <span class="spinner"></span><span>上传中 {{ uploadPct(current) }}%</span>
               <div class="progress"><div class="progress-bar bar-upload" :style="{ width: uploadPct(current) + '%' }"></div></div>
-              <a class="link" @click="cancelUpload(current.date)">取消</a>
+              <a class="link" @click="cancelUpload(current.key)">取消</a>
             </template>
             <template v-else-if="current.upload.state === 'done'">
               <i-icon name="check" :size="16"></i-icon>
               <span v-if="current.upload.results && current.upload.results.length === 1">投稿成功：<a class="link" @click="openBv(current.upload.results[0].bvid)">{{ current.upload.results[0].bvid }}</a></span>
               <span v-else>投稿成功，共 {{ current.upload.results.length }} 个稿件：<a v-for="r in current.upload.results" :key="r.bvid" class="link" @click="openBv(r.bvid)">{{ r.bvid }}</a></span>
-              <a class="link" @click="clearUpload(current.date)">知道了</a>
+              <a class="link" @click="clearUpload(current.key)">知道了</a>
             </template>
             <template v-else>
               <i-icon name="alert" :size="16"></i-icon><span class="upload-error">{{ uploadErrorText(current) }}</span>
-              <a class="link" @click="clearUpload(current.date)">关闭</a>
+              <a class="link" @click="clearUpload(current.key)">关闭</a>
             </template>
           </div>
 
@@ -211,7 +218,7 @@
                   <span class="spacer"></span>
                   <button class="btn btn-sm btn-ghost icon-only" title="上移" :disabled="i === 0" @click="reorder(v, 'up')"><i-icon name="arrow-up" :size="14"></i-icon></button>
                   <button class="btn btn-sm btn-ghost icon-only" title="下移" :disabled="i === currentVideos.length - 1" @click="reorder(v, 'down')"><i-icon name="arrow-down" :size="14"></i-icon></button>
-                  <button class="btn btn-sm btn-ghost" @click="openMove(v)"><i-icon name="move" :size="14"></i-icon>改到其它日期</button>
+                  <button class="btn btn-sm btn-ghost" @click="openMove(v)" title="挪到别的日期；也可以挪给别的主播（挪过去后就按那个主播的模板投稿）"><i-icon name="move" :size="14"></i-icon>改到其它日期</button>
                   <button v-if="isElectron" class="btn btn-sm btn-ghost" @click="showInFolder(v)"><i-icon name="folder" :size="14"></i-icon>打开位置</button>
                   <button v-else class="btn btn-sm btn-ghost" @click="copyServerPath(v)" title="复制这个视频在服务器上的路径"><i-icon name="copy" :size="14"></i-icon>复制路径</button>
                   <button class="btn btn-sm btn-ghost danger" @click="removeVideo(v)"><i-icon name="trash" :size="14"></i-icon>移除</button>
@@ -229,7 +236,7 @@
       <aside class="panel" v-if="current">
         <div class="panel-head">
           <h2>投稿信息</h2>
-          <span class="muted small">只影响 {{ current.date }} 这一天</span>
+          <span class="muted small">只影响 {{ current.date }} 这一天<template v-if="currentProfile"> · {{ currentProfile.name }}</template></span>
         </div>
         <div class="panel-body">
           <div class="field">
@@ -328,7 +335,7 @@
           </div>
         </div>
         <div class="panel-foot">
-          <button class="btn btn-primary btn-block" @click="uploadDate(current.date)" :disabled="current.upload && ['running', 'queued'].includes(current.upload.state)"><i-icon name="upload" :size="16"></i-icon>上传 {{ current.date }} 这一天</button>
+          <button class="btn btn-primary btn-block" @click="uploadTemplate(current.key)" :disabled="isUploading(current)"><i-icon name="upload" :size="16"></i-icon>上传 {{ current.date }} 这一天</button>
           <div class="muted small center-text" v-if="current.summary.fail">{{ failHint }}</div>
           <div class="muted small center-text" v-else-if="current.summary.unchecked">还有 {{ current.summary.unchecked }} 个视频没检测完。</div>
         </div>
@@ -340,7 +347,7 @@
         <span v-if="runtime.checkActive" class="status-item"><span class="spinner"></span>正在检测<template v-if="runtime.checkQueued">，队列 {{ runtime.checkQueued }}</template> <a class="link" @click="cancelCheck">取消</a></span>
         <span v-else class="status-item muted">检测：空闲</span>
         <span class="status-sep"></span>
-        <span v-if="activeUpload" class="status-item"><span class="spinner"></span>上传 {{ activeUpload.date }} · {{ uploadPct(activeUpload) }}% <a class="link" @click="cancelUpload(activeUpload.date)">取消</a></span>
+        <span v-if="activeUpload" class="status-item"><span class="spinner"></span>上传 {{ labelOf(activeUpload) }} · {{ uploadPct(activeUpload) }}% <a class="link" @click="cancelUpload(activeUpload.key)">取消</a></span>
         <span v-else class="status-item muted">上传：空闲</span>
         <span v-if="runtime.uploadQueue && runtime.uploadQueue.length" class="status-item">队列 {{ runtime.uploadQueue.length }} 个</span>
         <span v-if="totalStats.fixing" class="status-item">{{ totalStats.fixing }} 个修复中</span>
@@ -459,7 +466,7 @@
               </div>
               <div class="row mt8"><span class="muted small">定时发布：提交后</span><input class="input inline" type="number" min="0" max="720" v-model.number="profileDraft.scheduleHours"><span class="muted small">小时（0 = 立即发布）</span></div>
             </div>
-            <label class="check" v-if="current"><input type="checkbox" v-model="applyProfileToDate">把当前选中的 {{ current.date }} 改用这个档案</label>
+            <label class="check" v-if="current"><input type="checkbox" v-model="applyProfileToDate">把当前选中的 {{ current.date }} 这一天改用这个档案</label>
           </div>
           <div class="profile-side">
             <div class="field-title">点击插入占位符</div>
@@ -467,7 +474,7 @@
               <span v-for="p in placeholders" :key="p.key" class="chip chip-ph" :title="p.tip" @click="lastTemplateRef && insertInto(lastTemplateRef, '{' + p.key + '}')">{{ p.key }}</span>
             </div>
             <p class="muted small">先点一下要插入的模板输入框，再点占位符。日期类占位符支持偏移，例如 <code>{date|-1}</code> 表示前一天。</p>
-            <div class="field-title mt12">效果预览<span v-if="selectedDate" class="muted"> · {{ selectedDate }}</span></div>
+            <div class="field-title mt12">效果预览<span v-if="current" class="muted"> · {{ current.date }}<template v-if="currentProfile"> · {{ currentProfile.name }}</template></span></div>
             <div v-if="profilePreview" class="preview">
               <div class="preview-title">{{ profilePreview.title }}</div>
               <div class="preview-tags">{{ profilePreview.tag }}</div>
@@ -565,7 +572,7 @@
                 <li>选择监控文件夹，按设定间隔自动检测新增的视频文件；</li>
                 <li>文件大小连续若干次不变（录制完成）后才加入；</li>
                 <li>新视频自动按文件名里的日期归到对应模板，并检测时间戳；</li>
-                <li v-if="monitorDraft.autoUpload">连续 {{ monitorDraft.maxEmptyChecks }} 次检测没有新文件后，{{ monitorDraft.uploadMode === 'multi' ? '自动把每个视频单独投稿' : '自动把每个日期的视频合并成一个稿件投稿' }}（检测到还有文件在写入会重新计数）。</li>
+                <li v-if="monitorDraft.autoUpload">连续 {{ monitorDraft.maxEmptyChecks }} 次检测没有新文件后，{{ monitorDraft.uploadMode === 'multi' ? '自动把每个视频单独投稿' : '自动把每个主播每天的视频合并成一个稿件投稿' }}（检测到还有文件在写入会重新计数）。</li>
                 <li v-else>连续 {{ monitorDraft.maxEmptyChecks }} 次检测没有新文件后监控结束，不会自动投稿。</li>
               </ul>
             </div>
@@ -595,7 +602,7 @@
             </div>
             <div class="field">
               <span class="field-label">新视频归到哪个主播档案</span>
-              <div class="select-wrap full"><select class="select" v-model="monitorDraft.profileId"><option v-if="!profiles.length || monitorDraft.profileId == null" :value="null">默认档案（还没有档案时自动新建）</option><option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option></select></div>
+              <div class="select-wrap full"><select class="select" v-model="monitorDraft.profileId"><option :value="null" title="按文件名里的主播名识别，识别不出就用所在文件夹的名字（没有对应的档案时自动新建）">自动识别（按文件名 / 文件夹名）</option><option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option></select></div>
             </div>
             <div class="field">
               <label class="check"><input type="checkbox" v-model="monitorDraft.recursive">包含子文件夹</label>
@@ -618,7 +625,7 @@
                     <button class="seg" :class="{ on: monitorDraft.uploadMode === 'single' }" @click="monitorDraft.uploadMode = 'single'">单稿件模式</button>
                     <button class="seg" :class="{ on: monitorDraft.uploadMode === 'multi' }" @click="monitorDraft.uploadMode = 'multi'">多稿件模式</button>
                   </div>
-                  <div class="muted small mt8">单稿件：监控结束后，每个日期的视频合并成一个多P稿件提交；多稿件：每个视频检测通过后立刻单独投稿一条稿件。</div>
+                  <div class="muted small mt8">单稿件：监控结束后，每个主播每天的视频合并成一个多P稿件提交（同一天的不同主播各投各的）；多稿件：每个视频检测通过后立刻单独投稿一条稿件。</div>
                 </div>
                 <label class="check mt8"><input type="checkbox" v-model="monitorDraft.autoFix">发现时间戳跳变时自动修复，修复通过后再投稿</label>
               </template>
@@ -704,27 +711,27 @@
       </template>
 
       <template v-else-if="modal === 'move'">
-        <div class="modal-head"><h3>改到其它日期</h3><button class="icon-btn" @click="closeModal"><i-icon name="x"></i-icon></button></div>
+        <div class="modal-head"><h3>改到其它日期 / 主播</h3><button class="icon-btn" @click="closeModal"><i-icon name="x"></i-icon></button></div>
         <div class="modal-body">
-          <p class="muted">选一个已有的日期，或者输入一个新日期。被移动的视频会按新日期生成/并入模板。</p>
+          <p class="muted">选一个已有的（日期 + 主播），或者填一个新日期。移到别的主播那一边后，这个视频就跟着那个主播的模板投稿；只改日期的话主播不变。</p>
           <div class="move-list">
-            <label v-for="t in moveCandidates()" :key="t.date" class="move-item" :class="{ on: moveState.date === t.date }">
-              <input type="radio" name="move-date" :value="t.date" v-model="moveState.date">{{ t.date }} <span class="muted">{{ weekday(t.date) }} · {{ t.summary.total }} 个视频</span>
+            <label v-for="t in moveCandidates()" :key="t.key" class="move-item" :class="{ on: moveState.target === t.key }">
+              <input type="radio" name="move-target" :value="t.key" v-model="moveState.target" @change="moveState.newDate = ''">{{ t.date }} <span class="muted">{{ weekday(t.date) }} · {{ streamerOf(t) }} · {{ t.summary.total }} 个视频</span>
             </label>
-            </div>
-            <div class="row mt12"><span class="muted">或者新日期：</span><input type="date" class="input inline" v-model="moveState.date"></div>
+          </div>
+          <div class="row mt12"><span class="muted">或者新日期（主播不变）：</span><input type="date" class="input inline" v-model="moveState.newDate" @input="moveState.target = ''"></div>
         </div>
         <div class="modal-foot">
           <span class="spacer"></span>
           <button class="btn btn-ghost" @click="closeModal">取消</button>
-          <button class="btn btn-primary" :disabled="!moveState.date" @click="confirmMove">移动</button>
+          <button class="btn btn-primary" :disabled="!moveState.target && !moveState.newDate" @click="confirmMove">移动</button>
         </div>
       </template>
 
       <template v-else-if="modal === 'rename' && renameState">
         <div class="modal-head"><h3>批量重命名</h3><button class="icon-btn" @click="closeModal"><i-icon name="x"></i-icon></button></div>
         <div class="modal-body">
-          <p class="muted">给视频文件名批量加上前缀（比如主播名），方便归档管理。默认应用到全部 {{ dates.length }} 个日期的所有视频；不想全改的话可以勾选只处理当前这一天。会直接重命名硬盘上的文件，日期分组不受影响——文件名里的日期还在原处。</p>
+          <p class="muted">给视频文件名批量加上前缀（比如主播名），方便归档管理。会直接重命名硬盘上的文件，日期分组不受影响——文件名里的日期还在原处。</p>
           <div class="field">
             <span class="field-label">文件名前缀<b class="count">{{ renamePreviewCount }}/{{ renameIds.length }}</b></span>
             <div class="row">
@@ -743,7 +750,13 @@
             <div class="muted small mt8" v-if="renameState.replaceOld">会先把文件名开头的旧前缀（连同后面的空格）剥掉，再加上新前缀。不带旧前缀的文件不受影响，仍按“直接加前缀”处理。</div>
           </div>
           <div class="field">
-            <label class="check"><input type="checkbox" v-model="renameState.onlyCurrent">只应用到当前这一天（{{ current.date }}，共 {{ current.videos.length }} 个文件）</label>
+            <span class="field-label">应用到哪些视频</span>
+            <div class="check-list">
+              <label class="check"><input type="radio" value="streamer" v-model="renameState.scope">「{{ currentProfile ? currentProfile.name : '这个主播' }}」的全部日期（{{ renameCount('streamer') }} 个文件）</label>
+              <label class="check"><input type="radio" value="current" v-model="renameState.scope">只改当前这一天（{{ current.date }}，{{ renameCount('current') }} 个文件）</label>
+              <label class="check" v-if="renameStreamerCount > 1"><input type="radio" value="all" v-model="renameState.scope">所有主播的全部日期（{{ renameCount('all') }} 个文件）</label>
+            </div>
+            <div v-if="renameStreamerCount > 1 && renameState.scope !== 'all'" class="muted small mt8">列表里还有别的主播的录像，他们的文件不会被改名。</div>
           </div>
           <div class="field" v-if="renameSamples.length">
             <span class="field-label">效果预览</span>
@@ -783,9 +796,9 @@
         <div class="modal-body help">
           <h4>三步投稿</h4>
           <ol>
-            <li><b>导入</b>：把某个主播的录像（文件或文件夹）拖进窗口。软件按文件名里的日期自动分组，<b>一个日期一个模板</b>，标题、简介、标签由主播档案的模板自动填好。</li>
+            <li><b>导入</b>：把某个主播的录像（文件或文件夹）拖进窗口。软件按<b>日期和主播</b>自动分组，<b>一个主播一天一个模板</b>（主播从文件名或所在文件夹名识别），同一天有多个主播时各自一个模板，标题、简介、标签由主播档案的模板自动填好。</li>
             <li><b>检测</b>：导入后会自动逐个视频检查时间戳。不能上传的视频会标红，并写明在第几分几秒跳变。点“无损快速修复”几秒即可修好（只改时间戳、不重新编码），修不好的再用“重新压制”。</li>
-            <li><b>上传</b>：点“上传这一天”或“上传全部”。检测不通过的日期会被拦住，不会白白上传。</li>
+            <li><b>上传</b>：点“上传这一天”或“上传全部”。检测不通过的会被拦住，不会白白上传。</li>
           </ol>
           <h4>关于“该视频内部存在时间戳跳变”</h4>
           <p>这是 B 站在提交稿件时做的转码预检（错误码 21588）。报错里的 <code>bvc_check</code> 只给出有问题的分P序号（“0” 就是第 1 个），不会告诉你文件名。本软件在本地用同样的思路提前检查：同一路时间戳出现回退、或相邻间隔超过阈值，都算跳变。</p>
@@ -800,15 +813,15 @@
           <h4>文件夹监控：新录像自动投稿</h4>
           <p>点左侧“文件夹监控”，选好录播软件保存录像的文件夹，再点“开始监控”。软件会按设定的间隔检查文件夹：<b>文件大小连续几次都不变</b>（说明录制结束了）才加入，自动按日期分组、检测时间戳，有问题自动修复；连续几次都没有新文件后自动投稿。关掉这个窗口也会在后台继续监控，状态栏里能看到进度。</p>
           <ul>
-            <li><b>单稿件模式</b>：监控结束后，每个日期的视频合并成一个多P稿件；<b>多稿件模式</b>：每个视频检测通过后立刻单独投稿。</li>
+            <li><b>单稿件模式</b>：监控结束后，每个主播每天的视频合并成一个多P稿件（同一天的不同主播各投各的）；<b>多稿件模式</b>：每个视频检测通过后立刻单独投稿。</li>
             <li>勾选“定时开始”可以预约开始时间；勾选“软件启动后自动开始”，下次打开软件就会按上次的设置继续监控。</li>
             <li>检测到还有文件在写入时不会结束；文件加入后如果又变大了，会等它写完再重新检测，不会把半截文件传上去。</li>
           </ul>
           <h4>小提示</h4>
           <ul>
             <li>直播经常跨零点的话，在设置里把“日切”设为凌晨 6 点，后半夜的录像会归到前一天。</li>
-            <li>分错了日期：在视频上点“改到其它日期”。</li>
-            <li>在右侧修改标题/简介只影响那一天；要改所有日期，去“编辑档案”。</li>
+            <li>分错了日期或主播：在视频上点“改到其它日期”，可以挪到别的日期，也可以挪给别的主播（挪过去后就按那个主播的模板投稿）。</li>
+            <li>在右侧修改标题/简介只影响这一天的这个主播；要改所有日期，去“编辑档案”。</li>
             <li>投稿过的视频会记住 BV 号，下次再拖进来会自动跳过。</li>
           </ul>
         </div>

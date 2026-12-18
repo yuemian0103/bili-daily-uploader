@@ -245,7 +245,8 @@
             return {
                 view: null,
                 ready: false,
-                selectedDate: null,
+                // 当前选中的模板（一个主播的一天）的键：日期 + 主播档案
+                selectedKey: null,
                 progress: {},
                 zones: [],
                 toolsInfo: null,
@@ -277,7 +278,8 @@
                 accessForm: { next: '', repeat: '', message: '', ok: false },
                 picker: blankPicker(),
                 settingsDraft: blankSettings(),
-                moveState: { ids: [], date: '' },
+                // 改到其它日期 / 主播：target 是选中的已有模板的键，newDate 是填的新日期（主播不变）
+                moveState: { ids: [], target: '', newDate: '' },
                 importText: '',
                 renameState: null,
                 renamePreviewSeq: 0,
@@ -322,13 +324,20 @@
             activeUid() {
                 return this.view && this.view.runtime ? this.view.runtime.activeUid : null;
             },
-            dates() {
-                if (!this.view || !Array.isArray(this.view.dates)) return [];
-                return this.view.dates.map((d) => this.view.templates[d]).filter(Boolean);
+            // 列表里的模板：一个主播一天一个（日期新的在前，同一天按主播档案的先后）
+            templates() {
+                if (!this.view || !Array.isArray(this.view.keys)) return [];
+                return this.view.keys.map((k) => this.view.templates[k]).filter(Boolean);
+            },
+            // 每个视频所在的模板（批量重命名预览时要知道视频属于哪个主播）
+            videoTemplate() {
+                const map = {};
+                for (const t of this.templates) for (const id of t.videos) map[id] = t;
+                return map;
             },
             current() {
-                if (!this.view || !this.selectedDate) return null;
-                return this.view.templates[this.selectedDate] || null;
+                if (!this.view || !this.selectedKey) return null;
+                return this.view.templates[this.selectedKey] || null;
             },
             currentVideos() {
                 if (!this.current || !this.view) return [];
@@ -343,20 +352,24 @@
                 return this.view.profileOrder.map((id) => this.view.profiles[id]).filter(Boolean);
             },
             totalStats() {
-                const s = { days: 0, videos: 0, problems: 0, unchecked: 0, fixing: 0, uploaded: 0 };
-                for (const t of this.dates) {
+                // days 是不同的日期个数；同一个日期有多个主播时会有多个模板
+                const s = { days: 0, templates: 0, videos: 0, problems: 0, unchecked: 0, fixing: 0, uploaded: 0 };
+                const dates = new Set();
+                for (const t of this.templates) {
                     if (!t.summary || !t.summary.total) continue;
-                    s.days++;
+                    dates.add(t.date);
+                    s.templates++;
                     s.videos += t.summary.total;
                     s.problems += t.summary.fail;
                     s.unchecked += t.summary.unchecked;
                     s.fixing += t.summary.fixing;
                     if (t.upload && t.upload.state === 'done') s.uploaded++;
                 }
+                s.days = dates.size;
                 return s;
             },
-            readyDates() {
-                return this.dates.filter(
+            readyTemplates() {
+                return this.templates.filter(
                     (t) =>
                         t.summary &&
                         t.summary.total &&
@@ -365,6 +378,10 @@
                         !t.summary.fail &&
                         !(t.upload && ['running', 'queued', 'done'].includes(t.upload.state))
                 );
+            },
+            // 列表里有几个主播（决定“批量重命名”要不要显示“所有主播”这一项）
+            renameStreamerCount() {
+                return new Set(this.templates.map((t) => t.profileId)).size;
             },
             currentProblems() {
                 return this.currentVideos.filter((v) => isFixable(v) && !v.fixing);
@@ -427,14 +444,10 @@
                 return (this.runtime.checkActive ? 1 : 0) + (this.runtime.checkQueued || 0);
             },
             renameIds() {
-                if (!this.view) return [];
-                if (!(this.renameState && this.renameState.onlyCurrent)) {
-                    // 默认：全部日期
-                    const ids = [];
-                    for (const t of this.dates) for (const id of t.videos) ids.push(id);
-                    return ids;
-                }
-                return this.current ? this.current.videos.slice() : [];
+                if (!this.view || !this.current) return [];
+                const scope = (this.renameState && this.renameState.scope) || 'streamer';
+                if (scope === 'current') return this.current.videos.slice();
+                return this.renameTemplatesOf(scope).flatMap((t) => t.videos);
             },
             renameSamples() {
                 // 依赖 renamePreviewSeq 让输入时立刻刷新
@@ -479,7 +492,7 @@
                 this._offEvent = bridge.onEvent((e) => this.onEvent(e));
                 try {
                     this.view = await api('state:get');
-                    this.selectedDate = this.view.dates[0] || null;
+                    this.selectedKey = this.view.keys[0] || null;
                 } catch (e) {
                     this.toast(`读取状态失败：${e.message}`, 'error');
                 }
@@ -508,32 +521,42 @@
             onEvent(e) {
                 if (!e) return;
                 if (e.type === 'state') {
-                    // 记住各日期上一次的上传状态，用来检测「刚完成/刚失败」
+                    // 记住各模板上一次的上传状态，用来检测「刚完成/刚失败」
                     const prev = {};
-                    if (this.view && this.view.dates) {
-                        for (const d of this.view.dates) {
-                            const u = this.view.templates[d] && this.view.templates[d].upload;
-                            prev[d] = u ? u.state : null;
+                    if (this.view && this.view.keys) {
+                        for (const k of this.view.keys) {
+                            const u = this.view.templates[k] && this.view.templates[k].upload;
+                            prev[k] = u ? u.state : null;
                         }
                     }
+                    // 选中的模板如果没了（被移除，或者换了主播档案 / 被拆开后换了键），优先跟着它的视频走
+                    const selected = this.view && this.selectedKey ? this.view.templates[this.selectedKey] : null;
+                    const follow = selected ? selected.videos.slice() : [];
                     this.view = e.state;
-                    if (this.selectedDate && !this.view.templates[this.selectedDate]) this.selectedDate = this.view.dates[0] || null;
-                    if (!this.selectedDate && this.view.dates.length) this.selectedDate = this.view.dates[0];
+                    if (this.selectedKey && !this.view.templates[this.selectedKey]) {
+                        const next = follow.length ? this.view.keys.find((k) => this.view.templates[k].videos.some((id) => follow.includes(id))) : null;
+                        this.selectedKey = next || this.view.keys[0] || null;
+                        this.syncForm(true);
+                    } else if (!this.selectedKey && this.view.keys.length) {
+                        this.selectedKey = this.view.keys[0];
+                        this.syncForm(true);
+                    }
                     this.syncForm(false);
-                    // 不管当前在看哪个日期，任何日期刚投稿成功/失败都弹全局提醒
-                    for (const d of this.view.dates) {
-                        const u = this.view.templates[d] && this.view.templates[d].upload;
+                    // 不管当前在看哪个模板，任何模板刚投稿成功/失败都弹全局提醒
+                    for (const k of this.view.keys) {
+                        const u = this.view.templates[k] && this.view.templates[k].upload;
                         if (!u) continue;
-                        const was = prev[d];
+                        const was = prev[k];
+                        const label = this.labelOf(this.view.templates[k]);
                         if (u.state === 'done' && was && was !== 'done' && u.results && u.results.length) {
                             const links = u.results.map((r) => r.bvid).join('、');
-                            this.toast(u.results.length === 1 ? `${d} 投稿成功：${links}` : `${d} 投稿成功，共 ${u.results.length} 个稿件：${links}`, 'ok', 8000);
+                            this.toast(u.results.length === 1 ? `${label} 投稿成功：${links}` : `${label} 投稿成功，共 ${u.results.length} 个稿件：${links}`, 'ok', 8000);
                         } else if (u.state === 'failed' && was && was !== 'failed') {
-                            this.toast(`${d} 上传/投稿失败：${u.error || '未知错误'}`, 'error', 7000);
+                            this.toast(`${label} 上传/投稿失败：${u.error || '未知错误'}`, 'error', 7000);
                         }
                     }
                 } else if (e.type === 'progress') {
-                    this.progress = Object.assign({}, this.progress, { [e.videoId || e.date]: e });
+                    this.progress = Object.assign({}, this.progress, { [e.videoId || e.key]: e });
                 } else if (e.type === 'log') {
                     this.logs.push(e.entry);
                     if (this.logs.length > 600) this.logs.splice(0, this.logs.length - 600);
@@ -583,8 +606,27 @@
                 return { libx264: 'CPU (libx264)', h264_nvenc: 'NVIDIA 显卡', h264_qsv: 'Intel 显卡', h264_amf: 'AMD 显卡' }[name] || name || '';
             },
 
-            selectDate(date) {
-                this.selectedDate = date;
+            // ------------------------------------------------------------------ 模板（一个主播的一天）
+            isUploading(t) {
+                return !!(t && t.upload && ['running', 'queued'].includes(t.upload.state));
+            },
+
+            // 模板所属主播的名字
+            streamerOf(t) {
+                const p = t && this.view ? this.view.profiles[t.profileId] : null;
+                return p ? p.name : '';
+            },
+
+            // 提示里用的名字：同一天有多个主播时带上主播名，免得分不清是哪一个
+            labelOf(t) {
+                if (!t) return '';
+                const name = this.streamerOf(t);
+                const sameDay = this.templates.filter((x) => x.date === t.date).length;
+                return name && sameDay > 1 ? `${t.date}（${name}）` : t.date;
+            },
+
+            selectDate(key) {
+                this.selectedKey = key;
                 this.syncForm(true);
             },
 
@@ -596,7 +638,8 @@
                 try {
                     const r = await api('import', { paths: list });
                     if (r.added) {
-                        this.toast(`已导入 ${r.added} 个视频，自动分成 ${r.dates.length} 个日期`, 'ok');
+                        const days = `${r.days} 天`;
+                        this.toast(`已导入 ${r.added} 个视频，分成 ${r.keys.length > r.days ? `${days}、${r.keys.length} 个模板` : days}`, 'ok');
                     } else {
                         this.toast('没有新增视频（可能都已经导入过了）', 'info');
                     }
@@ -703,7 +746,7 @@
                 this.run('check:start', { all: true }, '已加入检测队列');
             },
             checkDate() {
-                if (this.current) this.run('check:start', { date: this.current.date });
+                if (this.current) this.run('check:start', { key: this.current.key });
             },
             checkVideo(v) {
                 this.run('check:start', { ids: [v.id] });
@@ -794,26 +837,36 @@
                 this.run('videos:remove', { ids: [v.id] });
             },
 
-            async removeDateCard(date) {
-                const t = this.view.templates[date];
-                const n = t ? t.videos.length : 0;
-                if (!(await this.confirm(`移除 ${date} 这一天（${n} 个视频）？不会删除硬盘上的文件。`, '移除'))) return;
-                this.run('template:remove', { date });
+            async removeTemplate(key) {
+                const t = this.view.templates[key];
+                if (!t) return;
+                if (!(await this.confirm(`从列表移除 ${t.date} 这一天「${this.streamerOf(t)}」的 ${t.videos.length} 个视频？不会删除硬盘上的文件。`, '移除'))) return;
+                this.run('template:remove', { key });
             },
 
             async removeAllDates() {
-                const total = this.totalStats.videos;
-                if (!(await this.confirm(`把列表里的全部 ${this.dates.length} 个日期（共 ${total} 个视频）从软件里移除？不会删除硬盘上的文件。`, '全部移除'))) return;
+                const s = this.totalStats;
+                const what = s.templates > s.days ? `${s.days} 天、${s.templates} 个模板` : `${s.days} 个日期`;
+                if (!(await this.confirm(`把列表里的全部 ${what}（共 ${s.videos} 个视频）从软件里移除？不会删除硬盘上的文件。`, '全部移除'))) return;
                 this.run('templates:removeAll', null, '已清空列表');
             },
 
             // ------------------------------------------------------------------ 批量重命名
+            // 某个范围包含的模板：streamer = 当前主播的全部日期，all = 所有主播
+            renameTemplatesOf(scope) {
+                const only = scope === 'streamer' && this.current ? this.current.profileId : null;
+                return this.templates.filter((t) => !only || t.profileId === only);
+            },
+            renameCount(scope) {
+                if (scope === 'current') return this.current ? this.current.videos.length : 0;
+                return this.renameTemplatesOf(scope).reduce((a, t) => a + t.videos.length, 0);
+            },
             openRename() {
                 if (!this.current) return;
                 const profileName = this.currentProfile ? this.currentProfile.name : '';
-                // 加主播名前缀通常是要给这个主播的全部日期统一归档，默认应用到全部日期；
-                // onlyCurrent 勾上才只改当前这一天
-                this.renameState = { prefix: profileName && profileName !== '新主播' ? profileName : '', onlyCurrent: false, replaceOld: false, oldPrefix: '' };
+                // 加主播名前缀通常是要给这个主播的全部日期统一归档，所以默认范围是“当前主播的全部日期”。
+                // 列表里可能有别的主播（现在是按主播分开的），他们的文件不能也加上这个名字。
+                this.renameState = { prefix: profileName && profileName !== '新主播' ? profileName : '', scope: 'streamer', replaceOld: false, oldPrefix: '' };
                 this.renamePreviewSeq++;
                 this.modal = 'rename';
             },
@@ -834,7 +887,9 @@
             },
 
             renameRender(prefix, v) {
-                const profile = this.currentProfile || { name: '', room: '', topicTitle: '' };
+                // {streamer} 等占位符按“这个视频自己所属的主播”渲染（范围是所有主播时各用各的档案）
+                const own = this.videoTemplate[v.id];
+                const profile = (own && this.view.profiles[own.profileId]) || this.currentProfile || { name: '', room: '', topicTitle: '' };
                 // 与后端同样的占位符渲染；非法字符换成下划线
                 const date = v.date;
                 const [, m, d] = String(date).split('-');
@@ -895,11 +950,13 @@
                     return;
                 }
                 const n = ids.length;
-                const scope = this.renameState.onlyCurrent ? this.current.date : `全部 ${this.dates.length} 个日期`;
+                const who = this.currentProfile ? this.currentProfile.name : '这个主播';
+                const scope =
+                    this.renameState.scope === 'current' ? `当前这一天（${this.current.date}）` : this.renameState.scope === 'all' ? '所有主播的全部日期' : `「${who}」的全部日期`;
                 const action = this.renameState.replaceOld
                     ? `把旧前缀「${this.renameState.oldPrefix.trim()}」换成「${this.renameState.prefix.trim()}」`
                     : `加前缀「${this.renameState.prefix.trim()}」`;
-                if (!(await this.confirm(`把 ${scope} 的 ${n} 个文件在硬盘上重命名（${action}）？日期分组不变。`, '重命名'))) return;
+                if (!(await this.confirm(`把${scope}的 ${n} 个文件在硬盘上重命名（${action}）？日期分组不变。`, '重命名'))) return;
                 this.renameBusy = true;
                 try {
                     const r = await api('videos:rename', {
@@ -929,22 +986,23 @@
             },
 
             openMove(v) {
-                const sourceDate = v ? v.date : this.current && this.current.date;
-                const ids = v ? [v.id] : this.current.videos.slice();
-                this.moveState = { ids, date: this.dates.find((d) => d.date !== sourceDate)?.date || '' };
+                const ids = v ? [v.id] : this.current ? this.current.videos.slice() : [];
+                this.moveState = { ids, target: '', newDate: '' };
                 this.modal = 'move';
             },
 
+            // 可以移过去的已有模板（不含这些视频现在所在的模板）
             moveCandidates() {
-                const src = this.moveState.ids.map((id) => this.view.videos[id] && this.view.videos[id].date).filter(Boolean);
-                return this.dates.filter((t) => !src.includes(t.date));
+                const from = new Set(this.moveState.ids.map((id) => this.videoTemplate[id]).filter(Boolean).map((t) => t.key));
+                return this.templates.filter((t) => !from.has(t.key));
             },
 
             confirmMove() {
-                const { ids, date } = this.moveState;
+                const { ids, target, newDate } = this.moveState;
                 this.modal = null;
-                if (!date) return;
-                this.run('videos:move', { ids, date }, '已移动').then((r) => r && this.selectDate(date));
+                if (!ids.length || (!target && !newDate)) return;
+                // 选了已有模板就按它（日期和主播都跟着它走）；填了新日期则主播不变
+                this.run('videos:move', target ? { ids, key: target } : { ids, date: newDate }, '已移动');
             },
 
             reorder(v, dir) {
@@ -955,7 +1013,7 @@
                 if (i < 0 || j < 0 || j >= ids.length) return;
                 ids.splice(i, 1);
                 ids.splice(j, 0, v.id);
-                this.run('videos:reorder', { date: this.current.date, ids });
+                this.run('videos:reorder', { key: this.current.key, ids });
             },
 
             // ------------------------------------------------------------------ 投稿信息（右侧表单）
@@ -970,7 +1028,7 @@
             resetField(key) {
                 if (!this.current || !this.isOverridden(key)) return;
                 this.dirty[key] = false;
-                this.run('template:update', { date: this.current.date, fields: { [key]: null } }, '已恢复为跟随主播档案');
+                this.run('template:update', { key: this.current.key, fields: { [key]: null } }, '已恢复为跟随主播档案');
             },
 
             onScheduleHours(e) {
@@ -993,17 +1051,17 @@
                 this.form[key] = value;
                 this.dirty[key] = true;
                 clearTimeout(this._fieldTimer);
-                const date = this.selectedDate;
-                this._fieldTimer = setTimeout(() => this.saveFields(date), 350);
+                const tplKey = this.selectedKey;
+                this._fieldTimer = setTimeout(() => this.saveFields(tplKey), 350);
             },
 
-            async saveFields(date) {
-                if (!date) return;
+            async saveFields(key) {
+                if (!key) return;
                 const fields = {};
                 for (const k of FIELD_KEYS) if (this.dirty[k]) fields[k] = this.form[k];
                 if (!Object.keys(fields).length) return;
                 try {
-                    await api('template:update', { date, fields });
+                    await api('template:update', { key, fields });
                 } catch (e) {
                     this.toast(`保存失败：${e.message}`, 'error');
                 }
@@ -1011,7 +1069,7 @@
 
             resetFields() {
                 if (!this.current) return;
-                this.run('template:resetFields', { date: this.current.date }, '已恢复为跟随主播档案').then((r) => r && this.syncForm(true));
+                this.run('template:resetFields', { key: this.current.key }, '已恢复为跟随主播档案').then((r) => r && this.syncForm(true));
             },
 
             onTagKey(e) {
@@ -1070,16 +1128,17 @@
                 this.onField('cover', '');
             },
 
+            // 顶部“主播档案”下拉框：把当前这一天整个改到选中的档案下面（那个主播同一天已有模板时就并过去）
             setDateProfile(id) {
-                if (!this.current) return;
-                this.run('template:setProfile', { date: this.current.date, profileId: id });
+                if (!this.current || id === this.current.profileId) return;
+                this.run('template:setProfile', { key: this.current.key, profileId: id });
             },
 
             async reidentifyProfiles() {
                 const r = await this.run('profiles:reidentify');
                 if (r) {
                     const extra = r.removed ? `，清理了 ${r.removed} 个空档案` : '';
-                    this.toast(r.changed ? `已按文件名重新识别 ${r.changed} 个日期的主播档案${extra}` : '各日期的档案已经是按文件名识别的了，无需改动', 'ok');
+                    this.toast(r.changed ? `已按文件名重新识别 ${r.changed} 个模板的主播档案${extra}` : '各模板的档案已经是按文件名识别的了，无需改动', 'ok');
                 }
             },
 
@@ -1103,12 +1162,13 @@
                 return { type: 'danger', text: '未上传' };
             },
 
-            uploadDate(date) {
+            // 上传一个模板（一个主播的一天）
+            uploadTemplate(key) {
                 if (!this.hasLogin) {
                     this.openLogin();
                     return;
                 }
-                this.run('upload:start', { dates: [date] }, '已加入上传队列');
+                this.run('upload:start', { keys: [key] }, '已加入上传队列');
             },
 
             uploadAll() {
@@ -1116,18 +1176,18 @@
                     this.openLogin();
                     return;
                 }
-                if (!this.readyDates.length) {
-                    this.toast('没有可以上传的日期：需要所有视频都检测通过，且尚未投稿', 'info');
+                if (!this.readyTemplates.length) {
+                    this.toast('没有可以上传的：需要所有视频都检测通过，且尚未投稿', 'info');
                     return;
                 }
-                this.run('upload:start', { dates: this.readyDates.map((t) => t.date) }, `已把 ${this.readyDates.length} 个日期加入上传队列`);
+                this.run('upload:start', { keys: this.readyTemplates.map((t) => t.key) }, `已把 ${this.readyTemplates.length} 个模板加入上传队列`);
             },
 
-            cancelUpload(date) {
-                this.run('upload:cancel', { date });
+            cancelUpload(key) {
+                this.run('upload:cancel', { key });
             },
-            clearUpload(date) {
-                this.run('upload:clear', { date });
+            clearUpload(key) {
+                this.run('upload:clear', { key });
             },
             openBv(bvid) {
                 this.run('shell:openExternal', { url: `https://www.bilibili.com/video/${bvid}` });
@@ -1254,7 +1314,7 @@
                 if (!this.profileDraft) return;
                 try {
                     // profileDraft 是 Vue 响应式 Proxy，Electron IPC 用结构化克隆无法传输，必须转成普通对象
-                    this.profilePreview = await api('render:preview', { profile: JSON.parse(JSON.stringify(this.profileDraft)), date: this.selectedDate || undefined });
+                    this.profilePreview = await api('render:preview', { profile: JSON.parse(JSON.stringify(this.profileDraft)), key: this.selectedKey || undefined });
                 } catch {
                     this.profilePreview = null;
                 }
@@ -1279,7 +1339,7 @@
                     // 深拷贝成普通对象：Vue 响应式 Proxy 无法被 Electron IPC 结构化克隆
                     const saved = await api('profiles:save', { profile: JSON.parse(JSON.stringify(d)), select: true });
                     if (this.current && this.applyProfileToDate && this.current.profileId !== saved.id) {
-                        await api('template:setProfile', { date: this.current.date, profileId: saved.id });
+                        await api('template:setProfile', { key: this.current.key, profileId: saved.id });
                     }
                     this.modal = null;
                     this.toast('主播档案已保存', 'ok');
@@ -1509,7 +1569,9 @@
                     d.enableIgnore = !!d.ignoreRegex;
                     d.delayedStart = false;
                     d.startTime = '';
-                    if (!d.profileId || !this.view.profiles[d.profileId]) d.profileId = this.view.currentProfileId;
+                    // “新视频归到哪个主播档案”没设置过就是自动识别（null），不再默认成当前选中的档案：
+                    // 这一项是真正生效的，默认绑定某个主播的话，监控文件夹里别的主播的录像也会被归到它下面。
+                    if (d.profileId && !this.view.profiles[d.profileId]) d.profileId = null;
                     this.monitorDraft = d;
                     this.monitorAutoStartFlag = !!(this.view && this.view.monitorAutoStart);
                 }
@@ -1722,7 +1784,7 @@
         return {
             ok: !!vm.view && rendered() && errors.length === 0 && Object.values(modals).every((m) => m.open && m.text > 20 && m.rendered),
             platform: bridge.platform,
-            dates: vm.view ? vm.view.dates.length : -1,
+            keys: vm.view ? vm.view.keys.length : -1,
             hasState: !!vm.view,
             tools: vm.toolsInfo ? { ffmpeg: !!vm.toolsInfo.ffmpeg, ffprobe: !!vm.toolsInfo.ffprobe } : null,
             modals,

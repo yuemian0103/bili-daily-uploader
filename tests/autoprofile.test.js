@@ -11,13 +11,22 @@ const os = require('os');
 const path = require('path');
 
 const { Core } = require('../main/core');
+const { tplByDate, keyByDate } = require('./helpers/templates');
 
 function makeCore(dir) {
-    return new Core({
+    const core = new Core({
         dataDir: path.join(dir, 'data'),
         credentials: { load: () => null, save: () => {}, clear: () => {} },
         qrToDataUrl: async () => 'data:image/png;base64,',
     });
+    core.state.settings.autoCheckOnAdd = false; // 视频都是空文件，不需要真的检测
+    return core;
+}
+
+/** 删测试目录：先等一下让防抖的状态保存写完，被占用时重试（Windows 下写入中会 EPERM）。 */
+async function removeDir(dir) {
+    await new Promise((r) => setTimeout(r, 200));
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
 }
 
 function touchVideo(dir, name, size = 1024) {
@@ -48,12 +57,12 @@ test('导入：拖入上层目录时，每个主播子文件夹自动建同名�
         assert.ok(names.includes('伊娃月evayue'), '应自动建「伊娃月evayue」档案');
 
         // 各日期绑定自己文件夹对应的档案
-        const t15 = core.state.templates['2023-11-15'];
-        const t03 = core.state.templates['2023-10-03'];
+        const t15 = tplByDate(core, '2023-11-15');
+        const t03 = tplByDate(core, '2023-10-03');
         assert.equal(core.state.profiles[t15.profileId].name, '邻家白兔Q');
         assert.equal(core.state.profiles[t03.profileId].name, '伊娃月evayue');
     } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
+        await removeDir(dir);
     }
 });
 
@@ -72,10 +81,10 @@ test('导入：同名文件夹再次导入复用已有档案，不重复建', as
         touchVideo(room, '2023-11-16 [19-49-44] b.flv');
         await core.handle('import', { paths: [room] });
         assert.equal(Object.keys(core.state.profiles).length, 1, '同名文件夹不重复建档');
-        const t16 = core.state.templates['2023-11-16'];
+        const t16 = tplByDate(core, '2023-11-16');
         assert.equal(core.state.profiles[t16.profileId].name, '某主播');
     } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
+        await removeDir(dir);
     }
 });
 
@@ -92,9 +101,9 @@ test('导入：拖入单个文件夹时档案名=文件夹名（原行为保持�
         assert.equal(Object.keys(core.state.profiles).length, 1);
         assert.equal(Object.values(core.state.profiles)[0].name, '文件夹主播');
         // 两个日期都绑同一个档案
-        assert.equal(core.state.templates['2023-11-15'].profileId, core.state.templates['2023-11-16'].profileId);
+        assert.equal(tplByDate(core, '2023-11-15').profileId, tplByDate(core, '2023-11-16').profileId);
     } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
+        await removeDir(dir);
     }
 });
 
@@ -122,9 +131,9 @@ test('导入：文件名带主播名时优先用它，不用文件夹名（视�
         assert.equal(r.added, 2);
         const names = Object.values(core.state.profiles).map((p) => p.name);
         assert.deepEqual(names, ['斗鱼-七哥张琪格'], '档案名应来自文件名，不是「视频下载」');
-        assert.equal(core.state.profiles[core.state.templates['2023-04-05'].profileId].name, '斗鱼-七哥张琪格');
+        assert.equal(core.state.profiles[tplByDate(core, '2023-04-05').profileId].name, '斗鱼-七哥张琪格');
     } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
+        await removeDir(dir);
     }
 });
 
@@ -141,16 +150,16 @@ test('重新识别：把旧数据里「视频下载」档案按文件名改成�
         // 模拟旧数据：把档案改名成「视频下载」（旧版按文件夹名建的行为）
         const oldProfile = Object.values(core.state.profiles)[0];
         oldProfile.name = '视频下载';
-        assert.equal(core.state.profiles[core.state.templates['2023-04-05'].profileId].name, '视频下载');
+        assert.equal(core.state.profiles[tplByDate(core, '2023-04-05').profileId].name, '视频下载');
 
         // 重新识别
         const r = await core.handle('profiles:reidentify');
         assert.equal(r.ok, true);
         assert.equal(r.changed, 1);
-        assert.equal(core.state.profiles[core.state.templates['2023-04-05'].profileId].name, '斗鱼-七哥张琪格');
+        assert.equal(core.state.profiles[tplByDate(core, '2023-04-05').profileId].name, '斗鱼-七哥张琪格');
         assert.equal(Object.values(core.state.profiles).filter((p) => p.name === '斗鱼-七哥张琪格').length, 1, '同名档案只建一个');
     } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
+        await removeDir(dir);
     }
 });
 
@@ -175,6 +184,6 @@ test('重新识别：清理被腾空的「视频下载」旧档案，保留手�
         assert.ok(names.includes('我手动建的档案'), '手动建的空档案保留');
         assert.ok(names.includes('斗鱼-七哥张琪格'), '正确档案存在');
     } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
+        await removeDir(dir);
     }
 });

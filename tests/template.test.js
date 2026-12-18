@@ -39,9 +39,11 @@ test('单日投稿开关：渲染与保存单日覆盖值', async () => {
     const profile = core.ensureProfile('测试主播');
     Object.assign(profile, { noReprint: 1, isOnlySelf: 0, upCloseReply: 1, upCloseDanmu: 0, scheduleHours: 2 });
     const date = '2026-01-01';
-    core.state.templates[date] = { date, profileId: profile.id, overrides: null, videos: [], upload: null, createdAt: Date.now() };
+    // 空模板（没有视频）：一个主播一天一个，键 = 日期@档案
+    const key = `${date}@${profile.id}`;
+    core.state.templates[key] = { date, profileId: profile.id, overrides: null, videos: [], upload: null, createdAt: Date.now() };
 
-    const base = core.renderDate(date);
+    const base = core.renderDate(key);
     assert.equal(base.noReprint, 1);
     assert.equal(base.isOnlySelf, 0);
     assert.equal(base.upCloseReply, 1);
@@ -49,10 +51,10 @@ test('单日投稿开关：渲染与保存单日覆盖值', async () => {
     assert.equal(base.scheduleHours, 2);
 
     await core.handle('template:update', {
-        date,
+        key,
         fields: { noReprint: 0, isOnlySelf: 1, upCloseReply: 0, upCloseDanmu: 1, scheduleHours: 5 },
     });
-    const overridden = core.renderDate(date);
+    const overridden = core.renderDate(key);
     assert.equal(overridden.noReprint, 0, '禁止转载可被单日覆盖');
     assert.equal(overridden.isOnlySelf, 1, '仅自己可见可被单日覆盖');
     assert.equal(overridden.upCloseReply, 0, '关闭评论可被单日覆盖');
@@ -60,7 +62,7 @@ test('单日投稿开关：渲染与保存单日覆盖值', async () => {
     assert.equal(overridden.scheduleHours, 5, '定时发布可被单日覆盖');
     assert.ok(overridden.overridden.includes('isOnlySelf'));
 
-    await core.handle('template:resetFields', { date });
+    await core.handle('template:resetFields', { key });
     const reset = core.renderDate(date);
     assert.equal(reset.isOnlySelf, 0, '恢复跟随后回到主播档案值');
     assert.equal(reset.scheduleHours, 2);

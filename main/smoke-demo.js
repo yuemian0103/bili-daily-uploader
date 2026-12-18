@@ -3,32 +3,37 @@
 // 仅供文档截图使用：往内存中的 core.state 注入一组演示数据，并通知界面刷新。
 // 绝不写真实 state.json —— 只在 --smoke-test --smoke-demo 时加载。
 
-const { defaultProfile } = require('./core');
+const { defaultProfile, tplKey } = require('./core');
 
 function injectDemoState(core) {
     const state = core.state;
     const profile = defaultProfile('斗鱼-七哥张琪格');
     profile.id = 'demo-profile';
     profile.tid = 21; // 生活 / 日常（当前全量分区表里的真实 tid）
-    state.profiles = { [profile.id]: profile };
-    state.profileOrder = [profile.id];
+    // 同一天（12-07）的另一个主播：各自的模板、分开列表
+    const profile2 = defaultProfile('虎牙-伊娃月evayue');
+    profile2.id = 'demo-profile-2';
+    state.profiles = { [profile.id]: profile, [profile2.id]: profile2 };
+    state.profileOrder = [profile.id, profile2.id];
     state.currentProfileId = profile.id;
     // 演示账号（仅截图用，假 UID、无任何真实凭证）
     state.account = { uid: 10000001, uname: '演示账号·大号', face: '', level: 6, vip: true };
 
-    const mk = (name, date, mmss, dateSource, check) => {
+    const mk = (owner, name, date, mmss, dateSource, check) => {
         const id = `demo-${date}-${mmss}`;
         const [m, s] = mmss.split(':').map(Number);
+        const sec = (m * 60 + s) * 60; // 当天第几秒
         return {
             id,
-            path: `E:\\录播软件\\斗鱼-七哥张琪格\\${name}`,
+            path: `E:\\录播软件\\${owner.name}\\${name}`,
+            profileId: owner.id,
             name,
             size: 268435456,
             mtimeMs: Date.now() - 86400000,
             date,
-            timeOfDay: m * 60 + s,
+            timeOfDay: sec,
             dateSource,
-            sortKey: m * 60 + s,
+            sortKey: sec,
             addedAt: Date.now(),
             check,
             checkState: check ? 'done' : 'none',
@@ -65,15 +70,18 @@ function injectDemoState(core) {
         }],
     });
 
-    const v1 = mk('斗鱼-七哥张琪格-2026-12-07 [19-30-00] 直播录像.flv', '2026-12-07', '19:30', 'filename', okCheck(7200000));
-    const v2 = mk('斗鱼-七哥张琪格-2026-12-07 [21-00-00] 直播录像.flv', '2026-12-07', '21:00', 'filename', badCheck(5400000));
-    const v3 = mk('斗鱼-七哥张琪格-2026-12-06 [20-00-00] 直播录像.flv', '2026-12-06', '20:00', 'filename', okCheck(8100000));
+    const v1 = mk(profile, '斗鱼-七哥张琪格-2026-12-07 [19-30-00] 直播录像.flv', '2026-12-07', '19:30', 'filename', okCheck(7200000));
+    const v2 = mk(profile, '斗鱼-七哥张琪格-2026-12-07 [21-00-00] 直播录像.flv', '2026-12-07', '21:00', 'filename', badCheck(5400000));
+    const v3 = mk(profile, '斗鱼-七哥张琪格-2026-12-06 [20-00-00] 直播录像.flv', '2026-12-06', '20:00', 'filename', okCheck(8100000));
+    const v4 = mk(profile2, '虎牙-伊娃月evayue-2026-12-07 [20-00-00] 直播录像.flv', '2026-12-07', '20:00', 'filename', okCheck(5400000));
 
-    state.videos = { [v1.id]: v1, [v2.id]: v2, [v3.id]: v3 };
-    const tpl = (date, videos) => ({ date, profileId: profile.id, overrides: null, videos, upload: null, createdAt: Date.now() });
+    state.videos = { [v1.id]: v1, [v2.id]: v2, [v3.id]: v3, [v4.id]: v4 };
+    // 一个主播一天一个模板：键 = 日期@档案
+    const tpl = (owner, date, videos) => ({ date, profileId: owner.id, overrides: null, videos, upload: null, createdAt: Date.now() });
     state.templates = {
-        '2026-12-07': tpl('2026-12-07', [v1.id, v2.id]),
-        '2026-12-06': tpl('2026-12-06', [v3.id]),
+        [tplKey('2026-12-07', profile.id)]: tpl(profile, '2026-12-07', [v1.id, v2.id]),
+        [tplKey('2026-12-07', profile2.id)]: tpl(profile2, '2026-12-07', [v4.id]),
+        [tplKey('2026-12-06', profile.id)]: tpl(profile, '2026-12-06', [v3.id]),
     };
     state.history = {};
     // 账号管理弹窗演示：纯展示用，不含任何真实凭证
@@ -87,7 +95,7 @@ function injectDemoState(core) {
         };
     }
     if (core.emitState) core.emitState();
-    return { profiles: 1, videos: 3, dates: 2 };
+    return { profiles: 2, videos: 4, templates: 3 };
 }
 
 module.exports = { injectDemoState };

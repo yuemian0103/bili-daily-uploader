@@ -400,16 +400,16 @@ class FolderMonitor {
             }
             if (!this.running || session !== this.session) return;
             const v = this.core.state.videos[id];
-            this.core.enqueueUpload({ date: v.date, onlyIds: [id], mode: 'separate' });
+            this.core.enqueueUpload({ key: this.core.keyOfVideo(v), onlyIds: [id], mode: 'separate' });
             this.core.log('info', `文件夹监控：${v.name} 已加入上传队列`);
         }
     }
 
-    /** 连续几次没有新文件 → 结束；单稿件模式在这里把每个日期的视频合并成一个稿件投稿。 */
+    /** 连续几次没有新文件 → 结束；单稿件模式在这里把每个模板（一个主播的一天）的视频合并成一个稿件投稿。 */
     async finish(session) {
         const core = this.core;
         if (this.config.autoUpload && this.config.uploadMode === 'single' && this.addedIds.length) {
-            const byDate = new Map();
+            const groups = new Map(); // 模板 → 这个模板里要投稿的视频
             for (const id of this.addedIds) {
                 const ok = await this.makeReady(id, session);
                 if (!ok) {
@@ -418,13 +418,13 @@ class FolderMonitor {
                     continue;
                 }
                 if (!this.running || session !== this.session) return;
-                const v = core.state.videos[id];
-                if (!byDate.has(v.date)) byDate.set(v.date, []);
-                byDate.get(v.date).push(id);
+                const key = core.keyOfVideo(core.state.videos[id]);
+                if (!groups.has(key)) groups.set(key, []);
+                groups.get(key).push(id);
             }
-            for (const [date, ids] of byDate) {
-                core.enqueueUpload({ date, onlyIds: ids, mode: 'multi' });
-                core.log('info', `文件夹监控：${date} 的 ${ids.length} 个视频已加入上传队列（合并为一个稿件）`);
+            for (const [key, ids] of groups) {
+                core.enqueueUpload({ key, onlyIds: ids, mode: 'multi' });
+                core.log('info', `文件夹监控：${core.dayLabel(key)} 的 ${ids.length} 个视频已加入上传队列（合并为一个稿件）`);
             }
         }
         this.lastMessage = this.config.autoUpload ? `连续 ${this.config.maxEmptyChecks} 次检测没有新文件，已自动投稿` : `连续 ${this.config.maxEmptyChecks} 次检测没有新文件，监控结束`;
