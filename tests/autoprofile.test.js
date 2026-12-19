@@ -187,3 +187,43 @@ test('重新识别：清理被腾空的「视频下载」旧档案，保留手�
         await removeDir(dir);
     }
 });
+
+test('设置：新档案默认仅自己可见，只影响以后新建的档案', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-autoprofile-private-'));
+    try {
+        const folder = path.join(dir, '录像');
+        fs.mkdirSync(folder);
+        const core = makeCore(dir);
+
+        // 先按默认设置导入一个主播：仍是公开
+        touchVideo(folder, '甲主播_2023-11-15 20-00-00.flv');
+        await core.handle('import', { paths: [folder] });
+        const jia = Object.values(core.state.profiles).find((p) => p.name === '甲主播');
+        assert.equal(jia.isOnlySelf, 0, '默认设置下新档案是公开');
+
+        // 打开设置后再导入一个新主播
+        await core.handle('settings:set', { patch: { newProfileOnlySelf: 1 } });
+        touchVideo(folder, '乙主播_2023-11-16 20-00-00.flv');
+        await core.handle('import', { paths: [folder] });
+        const yi = Object.values(core.state.profiles).find((p) => p.name === '乙主播');
+        assert.equal(yi.isOnlySelf, 1, '设置打开后新建的档案默认仅自己可见');
+        assert.equal(jia.isOnlySelf, 0, '已有档案不受影响');
+        assert.equal(core.renderDate(keyByDate(core, '2023-11-16')).isOnlySelf, 1, '投稿信息跟随档案');
+
+        // 单日覆盖仍然优先
+        await core.handle('template:update', { key: keyByDate(core, '2023-11-16'), fields: { isOnlySelf: 0 } });
+        assert.equal(core.renderDate(keyByDate(core, '2023-11-16')).isOnlySelf, 0, '单日覆盖仍优先于档案默认值');
+
+        // 按文件名重新识别时新建的档案也跟随设置：先导入一个没有主播前缀的文件，再模拟用户给它加上前缀
+        touchVideo(folder, '2023-11-17 20-00-00.flv');
+        await core.handle('import', { paths: [folder] });
+        const renamed = Object.values(core.state.videos).find((v) => v.name === '2023-11-17 20-00-00.flv');
+        renamed.name = '丙主播_2023-11-17 20-00-00.flv';
+        await core.handle('profiles:reidentify');
+        const bing = Object.values(core.state.profiles).find((p) => p.name === '丙主播');
+        assert.ok(bing, '重新识别建了「丙主播」档案');
+        assert.equal(bing.isOnlySelf, 1, '重新识别新建的档案也默认仅自己可见');
+    } finally {
+        await removeDir(dir);
+    }
+});

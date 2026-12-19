@@ -32,6 +32,8 @@ const DEFAULT_SETTINGS = {
     autoAll: false,
     autoFixOnAdd: false,
     autoUploadOnDone: false,
+    // 新建主播档案时默认“仅自己可见”（只影响以后新建的档案，已有档案不受影响）
+    newProfileOnlySelf: 0,
     proxy: '',
 };
 
@@ -97,7 +99,7 @@ function nextFreePath(dir, name) {
     throw new Error('目标位置已经有太多同名文件');
 }
 
-function defaultProfile(name) {
+function defaultProfile(name, settings) {
     return {
         id: uid(),
         name: name || '新主播',
@@ -115,7 +117,7 @@ function defaultProfile(name) {
         cover: '',
         mode: 'multi',
         noReprint: 0,
-        isOnlySelf: 0,
+        isOnlySelf: settings && settings.newProfileOnlySelf ? 1 : 0,
         openElec: 0,
         upCloseReply: 0,
         upCloseDanmu: 0,
@@ -428,7 +430,7 @@ class Core extends EventEmitter {
             }
             return p;
         }
-        p = defaultProfile(name);
+        p = defaultProfile(name, this.state.settings);
         this.state.profiles[p.id] = p;
         this.state.profileOrder.push(p.id);
         this.state.currentProfileId = p.id;
@@ -600,7 +602,7 @@ class Core extends EventEmitter {
             if (profileCache.has(name)) return profileCache.get(name);
             let p = Object.values(this.state.profiles).find((x) => x.name === name);
             if (!p) {
-                p = defaultProfile(name);
+                p = defaultProfile(name, this.state.settings);
                 this.state.profiles[p.id] = p;
                 this.state.profileOrder.push(p.id);
                 if (!this.state.currentProfileId) this.state.currentProfileId = p.id;
@@ -1508,6 +1510,23 @@ class Core extends EventEmitter {
         if (!this.login) throw new Error('请先登录 B 站');
         return { url: await submitLib.uploadCover({ login: this.login, proxy: this.state.settings.proxy, filePath: params.path }) };
     }
+
+    /** 删掉已经没有任何模板在用的主播档案（至少保留一个）。返回被删掉的档案名。 */
+    pruneUnusedProfiles(ids) {
+        const used = new Set(Object.values(this.state.templates).map((t) => t.profileId));
+        const removed = [];
+        for (const id of new Set(ids || [])) {
+            if (!id || used.has(id) || !this.state.profiles[id]) continue;
+            if (Object.keys(this.state.profiles).length <= 1) break;
+            const name = this.state.profiles[id].name || '未命名';
+            delete this.state.profiles[id];
+            this.state.profileOrder = this.state.profileOrder.filter((x) => x !== id);
+            if (this.state.currentProfileId === id) this.state.currentProfileId = this.state.profileOrder[0] || Object.keys(this.state.profiles)[0] || null;
+            removed.push(name);
+        }
+        if (removed.length) this.log('info', `已自动删除不再使用的主播档案：${removed.join('、')}`);
+        return removed;
+    }
 }
 
 function sleep(ms, signal) {
@@ -1579,7 +1598,7 @@ Core.prototype.methods = {
         const patch = p.profile || p.patch || {};
         let profile = patch.id && this.state.profiles[patch.id];
         if (!profile) {
-            profile = defaultProfile(patch.name);
+            profile = defaultProfile(patch.name, this.state.settings);
             this.state.profiles[profile.id] = profile;
             this.state.profileOrder.push(profile.id);
             if (!this.state.currentProfileId) this.state.currentProfileId = profile.id;
@@ -1618,7 +1637,7 @@ Core.prototype.methods = {
             if (cache.has(name)) return cache.get(name);
             let p = Object.values(this.state.profiles).find((x) => x.name === name);
             if (!p) {
-                p = defaultProfile(name);
+                p = defaultProfile(name, this.state.settings);
                 this.state.profiles[p.id] = p;
                 this.state.profileOrder.push(p.id);
                 if (!this.state.currentProfileId) this.state.currentProfileId = p.id;
@@ -1679,15 +1698,19 @@ Core.prototype.methods = {
     },
     'videos:remove': function (p) {
         let removed = 0;
+        const affected = new Set();
         for (const id of p.ids || []) {
             const v = this.state.videos[id];
             if (!v) continue;
+            const t = this.templateOf(v);
+            if (t) affected.add(t.profileId);
             if (this.fixJobs.has(id)) this.fixJobs.get(id).abort.abort();
             this.checkQueue = this.checkQueue.filter((x) => x !== id);
             this.detachVideo(v);
             delete this.state.videos[id];
             removed++;
         }
+        this.pruneUnusedProfiles([...affected]);
         this.emitState();
         return { removed };
     },
@@ -1848,14 +1871,17 @@ Core.prototype.methods = {
         const t = this.state.templates[p.key];
         if (!t) return { ok: false };
         if (isUploading(t)) throw new Error(`${this.dayLabel(t)} 正在上传，请先取消`);
+        const profileId = t.profileId;
         for (const id of t.videos) delete this.state.videos[id];
         delete this.state.templates[p.key];
+        this.pruneUnusedProfiles([profileId]);
         this.emitState();
         return { ok: true };
     },
     // 一键清空：把所有模板从列表里移除（不动硬盘上的文件）。正在上传/排队的模板保留，返回跳过的模板。
     'templates:removeAll': function () {
         const skipped = [];
+        const affected = new Set();
         let removed = 0;
         let removedVideos = 0;
         for (const key of Object.keys(this.state.templates)) {
@@ -1865,10 +1891,12 @@ Core.prototype.methods = {
                 continue;
             }
             removedVideos += t.videos.length;
+            affected.add(t.profileId);
             for (const id of t.videos) delete this.state.videos[id];
             delete this.state.templates[key];
             removed++;
         }
+        this.pruneUnusedProfiles([...affected]);
         this.emitState();
         this.log('info', `已清空列表：移除 ${removed} 个模板、${removedVideos} 个视频${skipped.length ? `（${skipped.join('、')} 正在上传，已保留）` : ''}`);
         return { ok: true, removed, removedVideos, skipped };

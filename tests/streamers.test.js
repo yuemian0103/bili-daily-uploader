@@ -761,3 +761,35 @@ test('清空 / 移除：按模板操作，正在上传的模板保留', async ()
         await cleanup(core, dir);
     }
 });
+
+test('移除：删完某主播的所有条目后自动删掉该档案，但至少留一个档案', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-streamers-prune-'));
+    const base = path.join(dir, '录播');
+    for (const name of ['主播甲', '主播乙']) fs.mkdirSync(path.join(base, name), { recursive: true });
+    touchVideo(path.join(base, '主播甲'), '2023-11-15 20-00-00.flv');
+    touchVideo(path.join(base, '主播甲'), '2023-11-16 20-00-00.flv');
+    touchVideo(path.join(base, '主播乙'), '2023-11-15 21-00-00.flv');
+    const core = makeCore(dir);
+    try {
+        await core.handle('import', { paths: [base] });
+        const jia = tplOf(core, '2023-11-15', '主播甲');
+        const jiaId = jia.profileId;
+        assert.equal(Object.keys(core.state.profiles).length, 2);
+
+        // 还有别的日期在用「主播甲」，档案要保留
+        await core.handle('template:remove', { key: tplKey('2023-11-15', jiaId) });
+        assert.ok(core.state.profiles[jiaId], '还有条目时档案保留');
+
+        // 删掉「主播甲」最后一个条目：档案跟着删掉
+        await core.handle('template:remove', { key: tplKey('2023-11-16', jiaId) });
+        assert.equal(core.state.profiles[jiaId], undefined, '没有条目后档案自动删除');
+        assert.equal(Object.values(core.state.profiles).filter((p) => p.name === '主播乙').length, 1, '其它主播的档案不受影响');
+
+        // 清空全部后至少保留一个档案
+        const yi = tplOf(core, '2023-11-15', '主播乙');
+        await core.handle('videos:remove', { ids: yi.videos.slice() });
+        assert.equal(Object.keys(core.state.profiles).length, 1, '至少保留一个档案');
+    } finally {
+        await cleanup(core, dir);
+    }
+});

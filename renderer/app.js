@@ -149,6 +149,7 @@
             autoAll: false,
             autoFixOnAdd: false,
             autoUploadOnDone: false,
+            newProfileOnlySelf: 0,
             proxy: '',
         };
     }
@@ -831,15 +832,36 @@
             },
 
             // ------------------------------------------------------------------ 视频操作
+            /** 这个模板是不是某个主播档案在列表里剩下的最后一个条目（删掉后档案会自动删除）。 */
+            isLastTemplateOfProfile(key) {
+                const t = this.view && this.view.templates[key];
+                if (!t || !this.view) return false;
+                return !this.view.keys.some((k) => k !== key && this.view.templates[k] && this.view.templates[k].profileId === t.profileId);
+            },
+
+            /** 视频所在模板的键（界面视图里找，不依赖主进程）。 */
+            templateKeyOfVideo(v) {
+                if (!v || !this.view) return null;
+                return this.view.keys.find((k) => {
+                    const t = this.view.templates[k];
+                    return t && (t.videos || []).includes(v.id);
+                }) || null;
+            },
+
             async removeVideo(v) {
-                if (!(await this.confirm(`从列表移除「${v.name}」？不会删除硬盘上的文件。`, '移除'))) return;
+                const key = this.templateKeyOfVideo(v);
+                const t = key ? this.view.templates[key] : null;
+                const last = key && this.isLastTemplateOfProfile(key);
+                const extra = last && t && t.videos.length === 1 ? '（这是这个主播最后一个条目，档案也会删除）' : '';
+                if (!(await this.confirm(`从列表移除「${v.name}」？不会删除硬盘上的文件。${extra}`, '移除'))) return;
                 this.run('videos:remove', { ids: [v.id] });
             },
 
             async removeTemplate(key) {
                 const t = this.view.templates[key];
                 if (!t) return;
-                if (!(await this.confirm(`从列表移除 ${t.date} 这一天「${this.streamerOf(t)}」的 ${t.videos.length} 个视频？不会删除硬盘上的文件。`, '移除'))) return;
+                const extra = this.isLastTemplateOfProfile(key) ? '（这个主播的最后一个条目，档案也会删除）' : '';
+                if (!(await this.confirm(`从列表移除 ${t.date} 这一天「${this.streamerOf(t)}」的 ${t.videos.length} 个视频？不会删除硬盘上的文件。${extra}`, '移除'))) return;
                 this.run('template:remove', { key });
             },
 

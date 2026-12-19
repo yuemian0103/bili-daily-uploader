@@ -512,7 +512,9 @@
             <div class="select-wrap full"><select class="select" v-model.number="settingsDraft.dayBoundaryHour"><option :value="0">不启用（按文件名里的日期）</option><option v-for="h in [1,2,3,4,5,6,7,8]" :key="h" :value="h">{{ h }} 点之前算前一天</option></select></div></label>
 
           <div class="field-title mt16">上传</div>
-          <div class="grid2">
+          <label class="check"><input type="checkbox" :checked="!!settingsDraft.newProfileOnlySelf" @change="settingsDraft.newProfileOnlySelf = $event.target.checked ? 1 : 0">新主播档案默认「仅自己可见」</label>
+          <div class="muted small mt8">只影响以后新建的档案（拖入新主播、按文件名识别新建等）。已有档案和单日的单独设置不受影响。</div>
+          <div class="grid2 mt8">
             <label class="field"><span class="field-label">分片并发数</span><input class="input" type="number" min="1" max="12" v-model.number="settingsDraft.concurrency"></label>
             <label class="field"><span class="field-label">上传线路</span>
               <div class="select-wrap full"><select class="select" v-model="settingsDraft.line"><option value="auto">自动测速</option><option v-for="l in lineOptions.slice(1)" :key="l" :value="l">{{ l }}</option></select></div></label>
