@@ -81,7 +81,7 @@ npm run smoke               # Electron 冒烟测试：界面启动并逐个打�
 容器版还有 43 项集成测试（需先启动 Docker 并构建好镜像，会在真实容器里走完整投稿流程、鉴权、挂载与降权场景）：
 
 ```bash
-node tests/container-itest.js . bili-daily:1.1.0
+node tests/container-itest.js . bili-daily:1.1.1
 ```
 
 ## 打包
@@ -93,7 +93,7 @@ npm run package             # 桌面版：dist/分日投稿助手/（便携文�
 npm run package:container   # 只组装容器版
 # 导出可直接 docker load 的镜像文件（x86_64，约 116 MB）：
 docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
-  --output "type=docker,name=bili-daily:1.1.0,dest=dist/分日投稿助手-容器版-v1.1.0-image.tar" "dist/分日投稿助手-容器版"
+  --output "type=docker,name=bili-daily:1.1.1,dest=dist/分日投稿助手-容器版-v1.1.1-image.tar" "dist/分日投稿助手-容器版"
 ```
 
 桌面版不使用 asar，`bin/` 下的 ffmpeg、ffprobe 和无损修复的工作线程都是普通文件。
@@ -110,8 +110,8 @@ docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
 docker compose up -d --build
 # 国内网络拉不动 Alpine 软件源时：
 docker compose build --build-arg APK_MIRROR=https://mirrors.aliyun.com/alpine && docker compose up -d
-# 不想构建：导入导出好的镜像文件后直接启动（仅 x86_64；文件在 dist/分日投稿助手-容器版-v1.1.0-image.tar）：
-docker load -i 分日投稿助手-容器版-v1.1.0-image.tar && docker compose up -d
+# 不想构建：导入导出好的镜像文件后直接启动（仅 x86_64；文件在 dist/分日投稿助手-容器版-v1.1.1-image.tar）：
+docker load -i 分日投稿助手-容器版-v1.1.1-image.tar && docker compose up -d
 ```
 
 浏览器打开 `http://NAS的IP:17821`，输入访问密码。要点：

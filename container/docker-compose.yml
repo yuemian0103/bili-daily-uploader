@@ -11,7 +11,7 @@
 services:
   bili-daily:
     build: .
-    image: bili-daily:1.1.0
+    image: bili-daily:1.1.1
     container_name: bili-daily
     restart: unless-stopped
     init: true                   # 由 Docker 负责回收子进程、转发停止信号
