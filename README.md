@@ -81,7 +81,7 @@ npm run smoke               # Electron 冒烟测试：界面启动并逐个打�
 容器版还有 43 项集成测试（需先启动 Docker 并构建好镜像，会在真实容器里走完整投稿流程、鉴权、挂载与降权场景）：
 
 ```bash
-node tests/container-itest.js . bili-daily:1.1.1
+node tests/container-itest.js . bili-daily:1.1.2
 ```
 
 ## 打包
@@ -93,7 +93,7 @@ npm run package             # 桌面版：dist/分日投稿助手/（便携文�
 npm run package:container   # 只组装容器版
 # 导出可直接 docker load 的镜像文件（x86_64，约 116 MB）：
 docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
-  --output "type=docker,name=bili-daily:1.1.1,dest=dist/分日投稿助手-容器版-v1.1.1-image.tar" "dist/分日投稿助手-容器版"
+  --output "type=docker,name=bili-daily:1.1.2,dest=dist/分日投稿助手-容器版-v1.1.2-image.tar" "dist/分日投稿助手-容器版"
 ```
 
 桌面版不使用 asar，`bin/` 下的 ffmpeg、ffprobe 和无损修复的工作线程都是普通文件。
@@ -110,8 +110,8 @@ docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
 docker compose up -d --build
 # 国内网络拉不动 Alpine 软件源时：
 docker compose build --build-arg APK_MIRROR=https://mirrors.aliyun.com/alpine && docker compose up -d
-# 不想构建：导入导出好的镜像文件后直接启动（仅 x86_64；文件在 dist/分日投稿助手-容器版-v1.1.1-image.tar）：
-docker load -i 分日投稿助手-容器版-v1.1.1-image.tar && docker compose up -d
+# 不想构建：导入导出好的镜像文件后直接启动（仅 x86_64；文件在 dist/分日投稿助手-容器版-v1.1.2-image.tar）：
+docker load -i 分日投稿助手-容器版-v1.1.2-image.tar && docker compose up -d
 ```
 
 浏览器打开 `http://NAS的IP:17821`，输入访问密码。要点：
@@ -127,6 +127,7 @@ docker load -i 分日投稿助手-容器版-v1.1.1-image.tar && docker compose u
 - **分组（一个主播一天一个模板）**：先定日期（文件名里的日期 → 上一级文件夹名 → 文件创建时间，支持“日切”），
   再定主播（文件名里日期前面的主播名 → 所在文件夹名，同名档案复用、没有就自动新建）。模板的键是“日期@主播档案”，
   同一天的不同主播各自一个模板、各自投稿；移动视频、更换档案、按文件名重新识别都会按这个规则合并或拆开。
+  顶部“主播档案”下拉列表里每个主播后面有删除键，可直接删除档案（还在用它的日期改到剩下的第一个档案，至少保留一个）。
   v1.0 的数据（只按日期分组）启动时自动升级：并在一起的一天按主播拆开，旧文件留备份（`state.json.v1.bak`）。
 - **投稿信息**：标题/简介/标签等可在某一天的某个主播上单独覆盖；右侧“更多选项”里还能单独设置禁止转载、仅自己可见、关闭评论/弹幕和定时发布，随时恢复跟随主播档案。设置里的「新主播档案默认仅自己可见」只影响以后新建的档案（拖入新主播、按文件名识别新建等），已有档案和单日覆盖不受影响。
 - **全自动流程**：设置里可一键开启「导入 → 自动检测 → 自动修复 → 自动上传」，也可单独勾选其中几步；想自动把新录像加入列表，用文件夹监控（可自定义目录、间隔、过滤、定时开始）。

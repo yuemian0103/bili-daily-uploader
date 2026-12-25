@@ -14,8 +14,9 @@ const { copyDir, copyFile, walk, keepRuntimeFile, collectRuntimeDeps, makeAppPac
 const root = path.join(__dirname, '..');
 const pkg = require('../package.json');
 
-function buildContainer({ log = (m) => console.log(m) } = {}) {
-    const DIST = path.join(root, 'dist');
+function buildContainer({ log = (m) => console.log(m), dist } = {}) {
+    // 输出目录：打包脚本传来的优先；单独运行本脚本时看环境变量 BD_DIST；都没有就是项目的 dist/
+    const DIST = dist ? path.resolve(dist) : process.env.BD_DIST ? path.resolve(process.env.BD_DIST) : path.join(root, 'dist');
     const NAME = `${pkg.productName}-容器版`;
     const outDir = path.join(DIST, NAME);
     log('组装容器版（NAS / Docker）…');

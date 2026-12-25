@@ -1,4 +1,4 @@
-// 容器集成测试（在宿主机上运行）：需要 Docker 和已经构建好的镜像 bili-daily:1.1.1，共 43 项检查。
+// 容器集成测试（在宿主机上运行）：需要 Docker 和已经构建好的镜像 bili-daily:1.1.2，共 43 项检查。
 // 用法：node tests/container-itest.js <项目目录> [镜像名]
 // 它会：起一个模拟 B 站；用各种挂载 / 环境变量组合运行容器；通过网页接口走完整流程；最后清理容器、卷和临时文件。
 'use strict';
@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 
 const project = path.resolve(process.argv[2]);
-const IMAGE = process.argv[3] || 'bili-daily:1.1.1';
+const IMAGE = process.argv[3] || 'bili-daily:1.1.2';
 const { startMockBili } = require(path.join(project, 'tests', 'helpers', 'mockbili'));
 const flvtool = require(path.join(project, 'tests', 'helpers', 'flvtool'));
 const FFMPEG = path.join(project, 'bin', 'ffmpeg.exe');

@@ -1,7 +1,8 @@
 'use strict';
 
 // 打包脚本：组装出可以直接双击运行的 Windows 软件（便携文件夹 + zip）。
-// 用法：node tools/package.js
+// 用法：node tools/package.js                   （输出到项目的 dist/）
+//       BD_DIST=<目录> node tools/package.js    （输出到别的文件夹：比如旧版本正在 dist 里运行、不能动它的时候）
 //
 // 做的事情：
 //   1. 把开发环境里的 Electron 运行时复制到 dist/_build/<ASCII 名>/，把 electron.exe 改名并换成软件图标和版本信息；
@@ -17,7 +18,8 @@ const { writeZip } = require('./zip');
 const root = path.join(__dirname, '..');
 const pkg = require('../package.json');
 
-const DIST = path.join(root, 'dist');
+/** 输出目录：默认是项目的 dist/。打包会先清空这个目录，所以旧版本正在 dist 里运行时，用环境变量 BD_DIST 换个地方。 */
+const DIST = process.env.BD_DIST ? path.resolve(process.env.BD_DIST) : path.join(root, 'dist');
 const BUILD_NAME = 'BiliDailyBuild'; // 中间目录用 ASCII 名，避免给 exe 写资源的工具不认中文路径
 const APP_NAME = pkg.productName;
 const EXE_NAME = `${APP_NAME}.exe`;
@@ -261,7 +263,7 @@ async function main() {
 
     const mb = (p) => (fs.statSync(p).size / 1048576).toFixed(1) + ' MB';
     // 容器版（NAS / Docker）：桌面版和容器版共用同一套代码，这里顺手一起组装出来
-    const container = require('./container-build').buildContainer({ log });
+    const container = require('./container-build').buildContainer({ log, dist: DIST });
     log('');
     log('打包完成，用时 ' + Math.round((Date.now() - started) / 1000) + ' 秒');
     log('  桌面版文件夹：' + outDir);
