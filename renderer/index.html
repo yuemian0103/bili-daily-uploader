@@ -33,10 +33,18 @@
       </div>
       <div class="topbar-center" v-if="view && templates.length">
         <span class="topbar-label">主播档案</span>
-        <div class="select-wrap">
-          <select class="select" :value="currentProfile ? currentProfile.id : ''" title="这一天属于哪个主播档案。换成别的档案，这一天（这个模板）会整个改到那个主播下面；那个主播同一天已经有录像时会并到一起" @change="setDateProfile($event.target.value)">
-            <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
-          </select>
+        <!-- 主播档案：自己画的下拉列表（原生下拉框里放不了按钮），每个主播后面带删除键 -->
+        <div class="profile-picker" ref="profilePicker">
+          <button type="button" class="select profile-trigger" :class="{ open: profileMenuOpen }" :disabled="!current" aria-haspopup="listbox" :aria-expanded="profileMenuOpen ? 'true' : 'false'" title="这一天属于哪个主播档案。点一个主播，这一天（这个模板）会整个改到那个主播下面（那个主播同一天已经有录像时会并到一起）；每个主播后面的删除键用来删除档案" @click="profileMenuOpen = !profileMenuOpen">
+            <span class="profile-trigger-name">{{ currentProfile ? currentProfile.name : '选择主播档案' }}</span>
+            <i-icon name="chevron-down" :size="14" class="profile-trigger-caret"></i-icon>
+          </button>
+          <div v-if="profileMenuOpen" class="profile-menu" role="listbox" aria-label="主播档案">
+            <div v-for="p in profiles" :key="p.id" class="profile-menu-row" :class="{ active: currentProfile && p.id === currentProfile.id }" role="option" :aria-selected="currentProfile && p.id === currentProfile.id ? 'true' : 'false'" tabindex="0" @click="pickProfile(p.id)" @keydown.enter.prevent="pickProfile(p.id)" @keydown.space.prevent="pickProfile(p.id)" @mousedown.prevent>
+              <span class="profile-menu-name" :title="p.name">{{ p.name }}</span>
+              <button type="button" class="profile-menu-delete" :disabled="profiles.length <= 1" :title="profiles.length <= 1 ? '至少保留一个主播档案' : '删除主播档案「' + p.name + '」：用它分组的日期会改用剩下的第一个档案，不会删除硬盘上的录像'" @click.stop="removeProfile(p)"><i-icon name="trash" :size="14"></i-icon></button>
+            </div>
+          </div>
         </div>
         <button v-if="currentProfile" class="btn btn-ghost btn-sm" @click="openProfile(currentProfile.id)" title="编辑主播档案的标题/简介/标签模板"><i-icon name="edit" :size="14"></i-icon>编辑档案</button>
         <button class="btn btn-ghost btn-sm" @click="reidentifyProfiles" title="从视频文件名里的主播名重新识别：同一个模板里混着的不同主播会被拆成各自的模板（修复档案名是文件夹名的情况）"><i-icon name="scan" :size="14"></i-icon>按文件名识别主播</button>

@@ -1611,6 +1611,8 @@ Core.prototype.methods = {
     },
     'profiles:delete': function (p) {
         if (!this.state.profiles[p.id]) return { ok: false };
+        // 至少保留一个档案：全删了的话，已有的日期没有档案可归，新导入的录像也没有档案可用
+        if (Object.keys(this.state.profiles).length <= 1) throw new Error('至少保留一个主播档案');
         delete this.state.profiles[p.id];
         this.state.profileOrder = this.state.profileOrder.filter((x) => x !== p.id);
         if (this.state.currentProfileId === p.id) this.state.currentProfileId = this.state.profileOrder[0] || null;

@@ -362,6 +362,103 @@ select {
     width: 100%;
 }
 
+/* ---------- 顶部的“主播档案”下拉列表：每个主播后面带删除键 ---------- */
+.profile-picker {
+    position: relative;
+}
+.profile-trigger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 196px;
+    max-width: 280px;
+    /* .select 的右侧留了 30px 给它自己的箭头；这里的箭头是单独放的，要贴到最右边，所以改回普通内边距 */
+    padding-right: 10px;
+    color: var(--text);
+    text-align: left;
+    font: inherit;
+}
+.profile-trigger.open {
+    border-color: var(--primary);
+}
+.profile-trigger-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.profile-trigger-caret {
+    flex: none;
+    color: var(--text-3);
+    /* 展开时转半圈朝上，收起时转回来 */
+    transition: transform 0.2s ease;
+}
+.profile-trigger.open .profile-trigger-caret {
+    transform: rotate(180deg);
+}
+.profile-menu {
+    position: absolute;
+    z-index: 45; /* 在弹窗遮罩（50）下面：删除前的确认框要盖住它 */
+    top: calc(100% + 4px);
+    left: 0;
+    min-width: 100%;
+    width: max-content;
+    max-width: 340px;
+    padding: 4px;
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--shadow-lg);
+    animation: fade 0.12s ease;
+}
+.profile-menu-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 4px 0 10px;
+    border-radius: 6px;
+    color: var(--text);
+    cursor: pointer;
+}
+.profile-menu-row:hover,
+.profile-menu-row:focus-visible,
+.profile-menu-row.active {
+    background: var(--primary-soft);
+}
+.profile-menu-row.active .profile-menu-name {
+    font-weight: 600;
+}
+.profile-menu-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.profile-menu-delete {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    display: inline-grid;
+    place-items: center;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-3);
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+}
+.profile-menu-delete:hover:not(:disabled) {
+    background: #fdeef0;
+    color: var(--red);
+}
+.profile-menu-delete:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
 .field {
     display: block;
     margin-bottom: 14px;

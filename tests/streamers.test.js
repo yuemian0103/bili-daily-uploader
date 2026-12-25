@@ -345,6 +345,10 @@ test('删除主播档案：用它过的模板改到第一个档案下面，同�
         assert.equal(left.videos.length, 2);
         assert.equal(core.state.videos[jia.videos[0]].profileId, left.profileId);
         assert.ok(!core.state.templates[tplKey('2023-11-15', jia.profileId)], '旧键下的模板没有了');
+        // 只剩一个档案时不能再删（顶部下拉列表里每个主播后面的删除键也是走这里）
+        await assert.rejects(core.handle('profiles:delete', { id: yi.profileId }), /至少保留一个主播档案/);
+        assert.deepEqual(Object.keys(core.state.profiles), [yi.profileId], '档案还在');
+        assert.ok(core.state.templates[tplKey('2023-11-15', yi.profileId)], '模板也原样保留');
     } finally {
         await cleanup(core, dir);
     }

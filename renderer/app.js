@@ -265,6 +265,8 @@
                 profileEditingId: null,
                 applyProfileToDate: true,
                 profilePreview: null,
+                // 顶部“主播档案”下拉列表是否展开
+                profileMenuOpen: false,
                 monitorDraft: blankMonitor(),
                 monitorPathInput: '',
                 monitorAutoStartFlag: false,
@@ -1155,6 +1157,28 @@
                 this.run('template:setProfile', { key: this.current.key, profileId: id });
             },
 
+            // 下拉列表里点了某个主播：收起列表，并把当前这一天改到这个档案下面
+            pickProfile(id) {
+                this.profileMenuOpen = false;
+                this.setDateProfile(id);
+            },
+
+            /** 删除一个主播档案（下拉列表里每个主播后面的删除键、编辑档案弹窗里的删除都用它）。
+             *  用它分组的日期会改用剩下的第一个档案；硬盘上的录像不受影响；至少要保留一个档案。 */
+            async removeProfile(p) {
+                this.profileMenuOpen = false;
+                if (!p || !this.view || !this.view.profiles[p.id]) return;
+                if (this.profiles.length <= 1) {
+                    this.toast('至少保留一个主播档案', 'info');
+                    return;
+                }
+                const used = this.templates.filter((t) => t.profileId === p.id).length;
+                const rest = this.profiles.filter((x) => x.id !== p.id);
+                const tip = used ? `有 ${used} 个模板（某个主播的某一天）正在用它，删除后会改用「${rest[0].name}」。` : '';
+                if (!(await this.confirm(`删除主播档案「${p.name}」？${tip}不会删除硬盘上的录像。`, '删除'))) return;
+                this.run('profiles:delete', { id: p.id }, `已删除主播档案「${p.name}」`);
+            },
+
             async reidentifyProfiles() {
                 const r = await this.run('profiles:reidentify');
                 if (r) {
@@ -1369,13 +1393,7 @@
                 }
             },
             async deleteProfile() {
-                if (this.profiles.length <= 1) {
-                    this.toast('至少保留一个主播档案', 'info');
-                    return;
-                }
-                if (!this.currentProfile) return;
-                if (!(await this.confirm(`删除主播档案「${this.currentProfile.name}」？已分组的日期会改用第一个档案。`, '删除'))) return;
-                this.run('profiles:delete', { id: this.currentProfile.id });
+                if (this.currentProfile) await this.removeProfile(this.currentProfile);
             },
             onProfileChange() {
                 this.refreshProfilePreview();
@@ -1710,6 +1728,15 @@
         },
 
         mounted() {
+            // 顶部“主播档案”下拉列表：点到列表外面或按 Esc 就收起
+            window.addEventListener('pointerdown', (e) => {
+                if (!this.profileMenuOpen) return;
+                const el = this.$refs.profilePicker;
+                if (!el || !(e.target instanceof Node) || !el.contains(e.target)) this.profileMenuOpen = false;
+            });
+            window.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape') this.profileMenuOpen = false;
+            });
             // 服务端说令牌无效（退出登录、改了密码、令牌过期）：回到访问密码页
             window.addEventListener('bili-daily:auth-required', () => {
                 this.needAccess = true;
@@ -1827,11 +1854,12 @@
         window.addEventListener('error', onWindowError);
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         const steps = {};
+        let menu = null;
         let restore = () => {};
         try {
             const end = Date.now() + 10000;
             while (!vm.view && Date.now() < end) await wait(100);
-            if (!vm.view) return { ok: false, steps, errors: ['界面还没有加载到状态'] };
+            if (!vm.view) return { ok: false, steps, menu, errors: ['界面还没有加载到状态'] };
             const saved = { view: vm.view, selectedKey: vm.selectedKey, progress: vm.progress };
             restore = () => {
                 vm.view = saved.view;
@@ -1865,6 +1893,11 @@
                 const b = mk(2);
                 tpl = { key, date, profileId, videos: [a.id, b.id], upload: null, overrides: null, summary: { total: 2, pass: 2, warn: 0, fail: 0, unchecked: 0, fixing: 0, size: a.size + b.size }, rendered };
                 view = { ...view, keys: [key], templates: { [key]: tpl }, videos: { ...view.videos, [a.id]: a, [b.id]: b } };
+            }
+            // 一个主播档案都没有时（还没导入过视频）造一个，顶部的档案下拉列表才有东西可列
+            if (!(view.profileOrder || []).length) {
+                tpl = { ...tpl, profileId: '__ui_p__' };
+                view = { ...view, profiles: { ...(view.profiles || {}), __ui_p__: { id: '__ui_p__', name: '界面测试主播' } }, profileOrder: ['__ui_p__'], currentProfileId: '__ui_p__', templates: { ...view.templates, [key]: tpl } };
             }
             // 整个界面都在 #app .app 里（顶栏 + 主体）；渲染一旦出错，Vue 会把它整个从页面上拿掉，只剩底色
             const shown = () => {
@@ -1908,6 +1941,19 @@
             steps.running = await show(record({ state: 'running', current: first, active: true }), { [first]: { kind: 'upload', videoId: first, key, ratio: 0.42, uploaded: 42, total: 100, speed: 1234567 } });
             steps.done = await show(record({ state: 'done', finishedAt: Date.now(), results: [{ videoId: first, bvid: 'BV1uiTestA', aid: 1, title: '测试' }, { videoId: tpl.videos[1], bvid: 'BV1uiTestB', aid: 2, title: '测试' }] }));
             steps.failed = await show(record({ state: 'failed', error: '界面测试用的失败原因', finishedAt: Date.now() }));
+            // 顶部“主播档案”下拉列表：能展开，每个主播一行，每行后面都有一个删除键
+            vm.profileMenuOpen = true;
+            await wait(150);
+            menu = {
+                profiles: vm.profiles.length,
+                trigger: !!document.querySelector('.profile-trigger'),
+                rows: document.querySelectorAll('.profile-menu .profile-menu-row').length,
+                dels: document.querySelectorAll('.profile-menu .profile-menu-delete').length,
+                shown: shown(),
+            };
+            vm.profileMenuOpen = false;
+            await wait(60);
+            menu.closed = !document.querySelector('.profile-menu');
             restore();
             await wait(150);
             const ok =
@@ -1921,11 +1967,15 @@
                 /投稿成功/.test(steps.done.bannerText) &&
                 /BV1uiTestA/.test(steps.done.bannerText) &&
                 /界面测试用的失败原因/.test(steps.failed.bannerText) &&
+                menu.rows >= 1 &&
+                menu.dels === menu.rows &&
+                menu.shown &&
+                menu.closed &&
                 shown();
-            return { ok, steps, errors };
+            return { ok, steps, menu, errors };
         } catch (e) {
             errors.push(`测试本身出错：${e && e.message}`);
-            return { ok: false, steps, errors };
+            return { ok: false, steps, menu, errors };
         } finally {
             restore();
             console.error = origError;
