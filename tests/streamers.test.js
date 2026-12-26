@@ -345,10 +345,19 @@ test('删除主播档案：用它过的模板改到第一个档案下面，同�
         assert.equal(left.videos.length, 2);
         assert.equal(core.state.videos[jia.videos[0]].profileId, left.profileId);
         assert.ok(!core.state.templates[tplKey('2023-11-15', jia.profileId)], '旧键下的模板没有了');
-        // 只剩一个档案时不能再删（顶部下拉列表里每个主播后面的删除键也是走这里）
-        await assert.rejects(core.handle('profiles:delete', { id: yi.profileId }), /至少保留一个主播档案/);
+        // 只剩一个档案、列表里还有日期在用它时不能再删（顶部下拉列表里每个主播后面的删除键也是走这里）
+        await assert.rejects(core.handle('profiles:delete', { id: yi.profileId }), /还有 1 个日期在用这个主播档案/);
         assert.deepEqual(Object.keys(core.state.profiles), [yi.profileId], '档案还在');
         assert.ok(core.state.templates[tplKey('2023-11-15', yi.profileId)], '模板也原样保留');
+        // 把日期从列表里移除后，最后一个档案也能删掉；再导入录像时会自动新建档案
+        await core.handle('templates:removeAll');
+        assert.deepEqual(Object.keys(core.state.templates), []);
+        await core.handle('profiles:delete', { id: yi.profileId });
+        assert.deepEqual(Object.keys(core.state.profiles), [], '最后一个档案删掉了');
+        assert.equal(core.state.currentProfileId, null);
+        await core.handle('import', { paths: [base] });
+        assert.ok(Object.keys(core.state.profiles).length >= 1, '再导入时自动新建了档案');
+        assert.equal(tplsOnDate(core, '2023-11-15').length, 2, '两个主播的这一天仍然各归各的档案');
     } finally {
         await cleanup(core, dir);
     }

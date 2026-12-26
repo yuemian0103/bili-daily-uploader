@@ -1611,8 +1611,10 @@ Core.prototype.methods = {
     },
     'profiles:delete': function (p) {
         if (!this.state.profiles[p.id]) return { ok: false };
-        // 至少保留一个档案：全删了的话，已有的日期没有档案可归，新导入的录像也没有档案可用
-        if (Object.keys(this.state.profiles).length <= 1) throw new Error('至少保留一个主播档案');
+        // 列表里的每一天都必须属于一个档案（标题、简介、分区都来自档案）。它是最后一个档案、而且还有日期在用时，
+        // 删了这些日期就没有档案可归，所以不让删；列表里已经没有日期时可以删，下次导入录像会自动新建档案
+        const used = this.viewKeys().filter((key) => this.state.templates[key].profileId === p.id).length;
+        if (Object.keys(this.state.profiles).length <= 1 && used) throw new Error(`列表里还有 ${used} 个日期在用这个主播档案，先把它们从列表里移除`);
         delete this.state.profiles[p.id];
         this.state.profileOrder = this.state.profileOrder.filter((x) => x !== p.id);
         if (this.state.currentProfileId === p.id) this.state.currentProfileId = this.state.profileOrder[0] || null;
@@ -1620,7 +1622,7 @@ Core.prototype.methods = {
         const fallback = this.state.profileOrder[0] || null;
         for (const key of this.viewKeys()) {
             const t = this.state.templates[key];
-            if (t.profileId === p.id) this.reassignTemplate(t, fallback);
+            if (t.profileId === p.id && fallback) this.reassignTemplate(t, fallback);
         }
         this.emitState();
         return { ok: true };

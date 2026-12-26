@@ -1163,18 +1163,33 @@
                 this.setDateProfile(id);
             },
 
+            // 只剩一个档案、而且列表里还有日期：这些日期都得靠它（标题、简介、分区来自档案），不能删。
+            // 列表里没有日期时，最后一个档案也能删，下次导入录像会自动新建档案
+            lastProfileInUse() {
+                return this.profiles.length <= 1 && this.templates.length > 0;
+            },
+            canDeleteProfile(p) {
+                return !!p && !this.lastProfileInUse();
+            },
+            profileDeleteTitle(p) {
+                if (this.lastProfileInUse()) return '列表里还有日期在用这个主播档案，先把它们从列表里移除';
+                const tip = this.profiles.length <= 1 ? '列表里已经没有日期，删除后下次导入录像时会自动新建档案。' : '用它分组的日期会改用剩下的第一个档案。';
+                return `删除主播档案「${p.name}」：${tip}不会删除硬盘上的录像`;
+            },
+
             /** 删除一个主播档案（下拉列表里每个主播后面的删除键、编辑档案弹窗里的删除都用它）。
-             *  用它分组的日期会改用剩下的第一个档案；硬盘上的录像不受影响；至少要保留一个档案。 */
+             *  用它分组的日期会改用剩下的第一个档案；硬盘上的录像不受影响；
+             *  只剩这一个档案、而且列表里还有日期时不能删。 */
             async removeProfile(p) {
                 this.profileMenuOpen = false;
                 if (!p || !this.view || !this.view.profiles[p.id]) return;
-                if (this.profiles.length <= 1) {
-                    this.toast('至少保留一个主播档案', 'info');
+                if (this.lastProfileInUse()) {
+                    this.toast(`列表里还有 ${this.templates.length} 个日期在用「${p.name}」，先把它们从列表里移除`, 'info');
                     return;
                 }
                 const used = this.templates.filter((t) => t.profileId === p.id).length;
                 const rest = this.profiles.filter((x) => x.id !== p.id);
-                const tip = used ? `有 ${used} 个模板（某个主播的某一天）正在用它，删除后会改用「${rest[0].name}」。` : '';
+                const tip = rest.length ? (used ? `有 ${used} 个模板（某个主播的某一天）正在用它，删除后会改用「${rest[0].name}」。` : '') : '列表里已经没有日期，删除后下次导入录像时会自动新建档案。';
                 if (!(await this.confirm(`删除主播档案「${p.name}」？${tip}不会删除硬盘上的录像。`, '删除'))) return;
                 this.run('profiles:delete', { id: p.id }, `已删除主播档案「${p.name}」`);
             },
